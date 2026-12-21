@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Basalt Console · Preline UI
 // @namespace    https://github.com/Rainlvan/basalt-colab
-// @version      1.1.0
+// @version      1.2.0
 // @description  Preline UI 风格全中文控制面板，整页接管 basalt-colab /_console，支持场景一键切换、可视化配置表单、实时指标、CU 账单与日志过滤
 // @author       Rainlvan
 // @match        https://tencent.akagicv.com:2096/_console*
@@ -29,9 +29,17 @@
       GM_addStyle(css);
       return;
     }
-    const st = document.createElement("style");
-    st.textContent = css;
-    (document.head || document.documentElement).appendChild(st);
+    const inject = () => {
+      const root = document.head || document.documentElement;
+      if (!root) return false;
+      const st = document.createElement("style");
+      st.textContent = css;
+      root.appendChild(st);
+      return true;
+    };
+    if (!inject()) {
+      document.addEventListener("DOMContentLoaded", inject, { once: true });
+    }
   }
 
   function safeStorageGet(store, key) {
@@ -80,9 +88,12 @@
   // Capture #key=... before original script could consume it.
   (function captureHashKey() {
     const hash = location.hash || "";
-    const m = hash.match(/key=([^&]+)/);
+    const m = hash.match(/(?:^#|&)key=([^&]+)/);
     if (m) {
-      safeStorageSet(localStorage, STORAGE_KEY, decodeURIComponent(m[1]));
+      try {
+        const decoded = decodeURIComponent(m[1]);
+        if (decoded) safeStorageSet(localStorage, STORAGE_KEY, decoded);
+      } catch (_) {}
       try { history.replaceState(null, "", location.pathname + location.search); } catch (_) {}
     }
   })();
@@ -90,18 +101,26 @@
   // Preserve real fetch for our SPA and neutralize original console.html's duplicate /_control/* + SSE calls.
   const nativeFetch = pageWin.fetch.bind(pageWin);
   try {
-    const origFetch = pageWin.fetch;
     Object.defineProperty(pageWin, "fetch", {
       configurable: true,
       writable: true,
       value: function (input, init) {
-        const url = typeof input === "string" ? input : (input && input.url) || "";
-        if (url.startsWith("/_control/") || url.includes("/_control/")) {
+        const rawUrl = typeof input === "string" ? input : (input && input.url) || "";
+        let isControl = false;
+        if (rawUrl) {
+          try {
+            const parsed = new URL(rawUrl, location.href);
+            isControl = parsed.origin === location.origin && parsed.pathname.startsWith("/_control/");
+          } catch (_) {
+            isControl = rawUrl.startsWith("/_control/");
+          }
+        }
+        if (isControl) {
           // Return an inert never-settling promise so original console.html never opens a duplicate SSE stream
           // and never triggers logout() / localStorage mutations.
           return new Promise(() => {});
         }
-        return origFetch.call(this, input, init);
+        return nativeFetch(input, init);
       },
     });
   } catch (_) {}
@@ -109,7 +128,7 @@
   // Immediately mask original console DOM at document-start to minimize flash.
   addGlobalStyle(`
     html, body { margin: 0 !important; padding: 0 !important; width: 100% !important; overflow-x: clip !important; }
-    body > :not(#${HOST_ID}) { display: none !important; }
+    body > :not(#${HOST_ID}):not(#basalt-preline-copy-sink) { display: none !important; }
     #${HOST_ID} { display: block !important; width: 100% !important; min-height: 100dvh; }
   `);
 
@@ -192,12 +211,14 @@
       solo: { max_running: 1, routing_mode: "exact", vram_reserve_mib: 400 },
       balanced: { max_running: 0, routing_mode: "balanced", vram_reserve_mib: 450 },
     },
-    quants: ["ud-iq1_m", "stq-2.25", "stq-2.75", "xylolabs-stq-2.7", "ud-iq2_xxs", "1017-ud-iq1_m", "custom"],
     hot_fields: [
-      "basalt.effort", "basalt.sampling.min_p", "basalt.sampling.presence_penalty",
-      "basalt.sampling.temperature", "basalt.sampling.top_k", "basalt.sampling.top_p",
-      "colab.idle_min", "colab.max_hours", "colab.min_balance", "colab.orphan_boot_s",
-      "colab.wait_gpu", "colab.wait_gpu_min", "proxy.strict_model",
+      "basalt.effort",
+      "colab.idle_min",
+      "colab.max_hours",
+      "colab.orphan_boot_s",
+      "colab.wait_gpu",
+      "colab.wait_gpu_min",
+      "proxy.strict_model",
     ],
   };
 
@@ -419,6 +440,10 @@
       box-shadow: 0 0 0 3px var(--primary-ring);
       outline: none;
     }
+    .input[aria-invalid="true"] {
+      border-color: var(--danger);
+      box-shadow: 0 0 0 3px var(--danger-soft);
+    }
     .textarea {
       min-height: 280px; resize: vertical; font-family: var(--font-mono); font-size: 13px; line-height: 1.5;
     }
@@ -543,7 +568,6 @@
       font-size: 14px;
     }
     .alert-danger { background: var(--danger-soft); border-color: rgba(220, 38, 38, 0.25); color: var(--danger); }
-    .alert-warn { background: var(--warn-soft); border-color: rgba(217, 119, 6, 0.25); color: var(--warn); }
 
     /* KPI Strip (Preline 4-col Stat Cards) */
     .kpi-grid {
@@ -664,7 +688,6 @@
     .field label { font-size: 13px; font-weight: 500; color: var(--text-2); }
     .field-help { font-size: 13px; color: var(--muted); }
     .field-span-2 { grid-column: span 2; }
-    .field-span-3 { grid-column: 1 / -1; }
 
     /* Accordion / Details (modern-web-guidance accordion) */
     details.preline-acc {
@@ -948,7 +971,7 @@
       logLevel: "all", // all | warn | steps
       busyAction: false,
       sseAbort: null,
-      pendingConfirm: null,
+      invalidFields: new Set(),
     };
 
     /* ----- Theme Management (modern-web-guidance dark-mode-toggle) ----- */
@@ -1028,7 +1051,7 @@
             </div>
             <div class="topbar-right">
               <label class="switch-label" title="开启后当 G4 暂无空闲配额时自动排队重试">
-                <input id="topWaitGpu" type="checkbox" switch>
+                <input id="topWaitGpu" type="checkbox" switch disabled>
                 <span>等待 GPU</span>
               </label>
               <button type="button" id="btnStartG4" class="btn btn-primary btn-sm">${ICONS.play} 启动 G4</button>
@@ -1139,22 +1162,21 @@
                       <span class="ctrl-hint">热更新即时生效</span>
                     </div>
                     <div class="seg" role="radiogroup" aria-label="Reasoning Effort">
-                      <label class="seg-item"><input type="radio" name="ovEffort" value="none"><span>none</span></label>
                       <label class="seg-item"><input type="radio" name="ovEffort" value="low"><span>low</span></label>
                       <label class="seg-item"><input type="radio" name="ovEffort" value="high"><span>high</span></label>
                       <label class="seg-item"><input type="radio" name="ovEffort" value="max"><span>max</span></label>
                     </div>
-                    <span class="ctrl-hint">控制思考深度，保存后无需重启 G4。</span>
+                    <span id="ovEffortHint" class="ctrl-hint">控制思考深度，保存后无需重启 G4。</span>
                   </div>
 
                   <div class="ctrl-block">
                     <div class="ctrl-label"><span>历史版本 / 自定义 Pack</span></div>
                     <select id="ovExtraQuant" class="select input-sm" aria-label="切换其他或自定义量化包">
-                      <option value="">选择 1017 旧版或 Custom</option>
+                      <option value="" disabled>选择 1017 旧版或 Custom</option>
                       ${EXTRA_QUANTS.map((q) => `<option value="${esc(q.quant)}">${esc(q.label)}</option>`).join("")}
                     </select>
                     <div id="ovCustomUrlWrap" class="hidden" style="margin-top:4px;">
-                      <input id="ovCustomUrl" class="input input-sm mono" type="url" placeholder="https://huggingface.co/.../model.basalt">
+                      <input id="ovCustomUrl" class="input input-sm mono" type="url" aria-label="自定义 .basalt Pack URL" placeholder="https://huggingface.co/.../model.basalt">
                     </div>
                   </div>
                 </div>
@@ -1217,7 +1239,6 @@
                     <label for="fVision">视觉模块 (Vision)</label>
                     <select id="fVision" class="select">
                       <option value="dynamic">dynamic（按需加载）</option>
-                      <option value="on">on（常驻显存）</option>
                       <option value="off">off（关闭）</option>
                     </select>
                   </div>
@@ -1227,11 +1248,13 @@
                   </div>
                   <div class="field">
                     <label for="fVramRes">VRAM 预留 (MiB)</label>
-                    <input id="fVramRes" class="input tabular" type="number" min="0" max="32768" step="50">
+                    <input id="fVramRes" class="input tabular" type="number" min="256" max="16384" step="50">
+                    <span class="field-help">范围 256–16384 MiB</span>
                   </div>
                   <div class="field">
                     <label for="fEngramCache">Engram RowCache (MiB)</label>
-                    <input id="fEngramCache" class="input tabular" type="number" min="0" max="65536" step="256">
+                    <input id="fEngramCache" class="input tabular" type="number" min="0" max="4096" step="256">
+                    <span class="field-help">范围 0–4096 MiB</span>
                   </div>
                   <div class="field">
                     <label for="fConvCache">Conversation Cache (MiB)</label>
@@ -1254,7 +1277,7 @@
               </div>
 
               <div class="form-section">
-                <h3>采样参数（Sampling · 热更新）</h3>
+                <h3>采样参数（Sampling · 需重启 G4）</h3>
                 <div class="form-grid">
                   <div class="field">
                     <label for="fTemp">temperature</label>
@@ -1280,27 +1303,28 @@
               </div>
 
               <div class="form-section">
-                <h3>Colab 调度与代理（热更新）</h3>
+                <h3>Colab 调度与代理</h3>
                 <div class="form-grid">
                   <div class="field">
-                    <label for="fIdleMin">空闲自动关机 (分钟)</label>
-                    <input id="fIdleMin" class="input tabular" type="number" min="1" max="120" step="1">
+                    <label for="fIdleMin">空闲自动关机 (分钟 · 热更新)</label>
+                    <input id="fIdleMin" class="input tabular" type="number" min="0.01" max="120" step="1">
                   </div>
                   <div class="field">
-                    <label for="fMaxHours">单次最长运行 (小时)</label>
-                    <input id="fMaxHours" class="input tabular" type="number" min="0.5" max="24" step="0.5">
+                    <label for="fMaxHours">单次最长运行 (小时 · 热更新)</label>
+                    <input id="fMaxHours" class="input tabular" type="number" min="0.001" max="24" step="0.5">
                   </div>
                   <div class="field">
-                    <label for="fMinBal">最低 CU 余额保护</label>
-                    <input id="fMinBal" class="input tabular" type="number" min="0" max="1000" step="1">
+                    <label for="fMinBal">最低 CU 余额保护 (开机检查)</label>
+                    <input id="fMinBal" class="input tabular" type="number" min="0" max="100000" step="1">
                   </div>
                   <div class="field">
                     <label for="fWaitGpuMin">等待空闲 GPU 上限 (分钟，0=无限)</label>
                     <input id="fWaitGpuMin" class="input tabular" type="number" min="0" max="1440" step="5">
                   </div>
                   <div class="field">
-                    <label for="fOrphanBoot">孤儿启动自动取消 (秒)</label>
-                    <input id="fOrphanBoot" class="input tabular" type="number" min="0" max="600" step="5">
+                    <label for="fOrphanBoot">孤儿启动自动取消 (秒 · 热更新)</label>
+                    <input id="fOrphanBoot" class="input tabular" type="number" min="0.5" max="600" step="0.5">
+                    <span class="field-help">最低 0.5 秒</span>
                   </div>
                   <div class="field" style="justify-content:center;">
                     <label class="switch-label" style="margin-top:18px;">
@@ -1376,7 +1400,7 @@
 
               <div id="clientTablist" class="tablist" role="tablist" aria-label="支持的客户端列表"></div>
 
-              <div class="card-body">
+              <div id="clientPanel" class="card-body" role="tabpanel">
                 <div class="between" style="margin-bottom:12px;">
                   <div>
                     <strong id="clTitle" style="font-size:15px;">—</strong>
@@ -1459,7 +1483,7 @@
                   </div>
                 </div>
                 <div class="toolbar-bar">
-                  <input id="logSearch" class="input input-sm" type="search" placeholder="筛选关键词..." style="width:220px;max-width:100%;">
+                  <input id="logSearch" class="input input-sm" type="search" aria-label="筛选日志关键词" placeholder="筛选关键词..." style="width:220px;max-width:100%;">
                   <div class="row">
                     <div class="seg" role="radiogroup" aria-label="日志级别过滤">
                       <label class="seg-item"><input type="radio" name="logLevel" value="all" checked><span>全部</span></label>
@@ -1541,6 +1565,7 @@
         okBtn.onclick = () => cleanup(true);
         $("dlgCancel").onclick = () => cleanup(false);
         dlg.oncancel = (e) => { e.preventDefault(); cleanup(false); };
+        if (dlg.open) dlg.close();
         dlg.showModal();
       });
     }
@@ -1557,23 +1582,45 @@
       return r;
     }
 
+    async function readJsonSafe(r) {
+      const text = await r.text();
+      let data = null;
+      if (text) {
+        try { data = JSON.parse(text); } catch (_) {}
+      }
+      return { ok: r.ok, status: r.status, data, text };
+    }
+
     async function copyRaw(text, btn) {
       if (!text) return;
+      let copied = false;
       try {
         await navigator.clipboard.writeText(text);
+        copied = true;
       } catch (_) {
         const ta = document.createElement("textarea");
+        ta.id = "basalt-preline-copy-sink";
         ta.value = text;
-        ta.style.cssText = "position:fixed;opacity:0;";
-        document.body.appendChild(ta);
+        ta.setAttribute("readonly", "");
+        ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0;";
+        (document.body || document.documentElement).appendChild(ta);
+        ta.focus();
         ta.select();
-        document.execCommand("copy");
+        try { copied = document.execCommand("copy"); } catch (__) { copied = false; }
         ta.remove();
       }
+      if (!copied) {
+        toast("复制失败，请手动选中复制", "err", 3000);
+        return;
+      }
       if (btn) {
-        const orig = btn.textContent;
+        if (!btn.dataset.origLabel) btn.dataset.origLabel = btn.textContent;
+        if (btn._copyTimer) clearTimeout(btn._copyTimer);
         btn.textContent = "已复制 ✓";
-        setTimeout(() => { btn.textContent = orig; }, 1400);
+        btn._copyTimer = setTimeout(() => {
+          btn.textContent = btn.dataset.origLabel;
+          btn._copyTimer = null;
+        }, 1400);
       }
       toast("已复制到剪贴板", "ok", 2200);
     }
@@ -1615,6 +1662,12 @@
     function logout(msg) {
       safeStorageRemove(localStorage, STORAGE_KEY);
       state.apiKey = "";
+      state.lastBaseState = null;
+      state.savedConfig = null;
+      state.draftConfig = null;
+      state.busyAction = false;
+      state.invalidFields.clear();
+      $("topWaitGpu").disabled = true;
       if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
       showAuth(msg || "");
     }
@@ -1623,6 +1676,7 @@
       if (state.sseAbort) state.sseAbort.abort();
       const ctrl = new AbortController();
       state.sseAbort = ctrl;
+      let backoffMs = 2000;
       while (!ctrl.signal.aborted && state.apiKey) {
         try {
           const r = await api("/_control/events", { signal: ctrl.signal });
@@ -1638,29 +1692,43 @@
             buf = lines.pop() || "";
             for (const ln of lines) {
               if (ln.startsWith("data: ")) {
-                try { renderStatus(JSON.parse(ln.slice(6))); } catch (_) {}
+                try {
+                  renderStatus(JSON.parse(ln.slice(6)));
+                  backoffMs = 2000;
+                } catch (_) {}
               }
             }
           }
         } catch (e) {
           if (ctrl.signal.aborted || e.message === "unauthorized") return;
-          await new Promise((res) => setTimeout(res, 2000));
+          backoffMs = Math.min(10000, backoffMs * 2);
         }
+        if (ctrl.signal.aborted || !state.apiKey) return;
+        await new Promise((res) => setTimeout(res, backoffMs));
       }
     }
 
     async function verifyAndBoot() {
+      let st;
       try {
         const r = await api("/_control/status");
-        const st = await r.json();
-        $("authView").classList.add("hidden");
-        $("appView").classList.remove("hidden");
-        renderStatus(st);
-        await Promise.all([loadConfig(), loadClients(), loadUsage(), loadLogs()]);
-        startEventStream();
+        const parsed = await readJsonSafe(r);
+        if (!parsed.ok || !parsed.data) throw new Error(parsed.data?.error?.message || `HTTP ${parsed.status}`);
+        st = parsed.data;
       } catch (e) {
         if (e.message !== "unauthorized") showAuth("无法连接到代理服务：" + e.message);
+        return;
       }
+      $("authView").classList.add("hidden");
+      $("appView").classList.remove("hidden");
+      renderStatus(st);
+      await Promise.all([
+        loadConfig({ showError: true }),
+        loadClients({ showError: false }),
+        loadUsage({ showError: false }),
+        loadLogs({ showError: false }),
+      ]);
+      startEventStream();
     }
 
     function formatUncensorZh(raw) {
@@ -1676,10 +1744,13 @@
       const prevBase = state.lastBaseState;
       const base = st.state && st.state.startsWith("ready") ? "ready" : (st.state || "off");
       state.lastBaseState = base;
-      if (prevBase !== null && prevBase !== base && (base === "ready" || base === "off")) {
-        loadClients();
-        loadUsage();
-        loadLogs();
+      if (prevBase !== null && prevBase !== base) {
+        updateDirtyIndicators();
+        if (!state.busyAction && (base === "ready" || base === "off")) {
+          loadClients();
+          loadUsage();
+          loadLogs();
+        }
       }
 
       const info = stateLabel(st.state);
@@ -1711,7 +1782,7 @@
         if (b) {
           b.textContent = applyLabel;
           b.className = applyBtnCls;
-          b.disabled = state.busyAction || base === "starting" || base === "stopping";
+          b.disabled = state.busyAction || state.invalidFields.size > 0 || !state.draftConfig || base === "starting" || base === "stopping";
         }
       }
 
@@ -1889,9 +1960,13 @@
       const hasChanges = hot.length > 0 || cold.length > 0;
       const running = state.lastBaseState === "ready";
 
+      const hasInvalid = state.invalidFields.size > 0;
       let text = "当前配置已与服务器同步";
       let cls = "clean-note";
-      if (hasChanges) {
+      if (hasInvalid) {
+        cls = "dirty-note";
+        text = `存在 ${state.invalidFields.size} 项超出合法范围的数值输入，请修正后再保存`;
+      } else if (hasChanges) {
         cls = "dirty-note";
         if (cold.length > 0 && running) {
           text = `有未保存改动：${cold.length} 项冷配置需重启 G4 生效` + (hot.length ? `，${hot.length} 项可热更新` : "");
@@ -1906,11 +1981,16 @@
         if (el) { el.textContent = text; el.className = cls; }
       }
       for (const id of ["btnOvDiscard", "btnCfgDiscard"]) {
-        $(id)?.classList.toggle("hidden", !hasChanges);
+        $(id)?.classList.toggle("hidden", !hasChanges && !hasInvalid);
       }
       for (const id of ["btnOvSave", "btnCfgSave"]) {
         const btn = $(id);
-        if (btn) btn.disabled = !hasChanges || state.busyAction;
+        if (btn) btn.disabled = !hasChanges || hasInvalid || state.busyAction;
+      }
+      const base = state.lastBaseState || "off";
+      for (const id of ["btnOvSaveApply", "btnCfgSaveRestart"]) {
+        const btn = $(id);
+        if (btn) btn.disabled = hasInvalid || !state.draftConfig || state.busyAction || base === "starting" || base === "stopping";
       }
     }
 
@@ -1922,20 +2002,26 @@
       const p = cfg.proxy || {};
       const s = b.sampling || {};
 
+      // Clear any previous field validation highlights when syncing from canonical draft
+      for (const fid of state.invalidFields) {
+        $(fid)?.removeAttribute("aria-invalid");
+      }
+      state.invalidFields.clear();
+
       // Overview controls
       renderScenarioCards();
-      const uncEffective = Boolean(b.uncensor) && Number(b.uncensor_scale) > 0;
-      shadow.querySelectorAll('input[name="ovUncensor"]').forEach((r) => {
-        r.checked = (r.value === "true") === uncEffective;
-      });
-      const scaleVal = Number(b.uncensor_scale ?? 1.0);
-      $("ovScaleRange").value = String(Math.min(1.5, Math.max(0.5, scaleVal > 0 ? scaleVal : 1.0)));
-      $("ovScaleLabel").textContent = uncEffective ? `×${scaleVal.toFixed(2).replace(/\.00$/, ".0")}` : "原版";
-      $("ovScaleWrap").classList.toggle("hidden", !uncEffective);
+      syncUncensorOverview();
 
+      const effStr = String(b.effort || "high").toLowerCase();
       shadow.querySelectorAll('input[name="ovEffort"]').forEach((r) => {
-        r.checked = r.value === String(b.effort || "high").toLowerCase();
+        r.checked = r.value === effStr;
       });
+      const effHint = $("ovEffortHint");
+      if (effHint) {
+        effHint.textContent = ["low", "high", "max"].includes(effStr)
+          ? "控制思考深度，保存后无需重启 G4。"
+          : `当前已配置自定义数值 Effort：${effStr}（热更新即时生效）`;
+      }
 
       const isExtra = EXTRA_QUANTS.some((x) => x.quant === b.quant);
       $("ovExtraQuant").value = isExtra ? b.quant : "";
@@ -1943,11 +2029,11 @@
       $("ovCustomUrl").value = b.pack_url || "";
 
       // Topbar wait_gpu mirrors colab.wait_gpu
+      $("topWaitGpu").disabled = false;
       $("topWaitGpu").checked = Boolean(c.wait_gpu);
 
       // Visual Config Form
-      const prof = detectProfile(b);
-      shadow.querySelectorAll('input[name="cfgProfile"]').forEach((r) => { r.checked = r.value === prof; });
+      syncProfileRadios();
 
       const ctxSel = $("fMaxContext");
       const ctxVal = String(b.max_context || 262144);
@@ -1962,7 +2048,7 @@
       $("fMaxRunning").value = b.max_running ?? 0;
       $("fRoutingMode").value = b.routing_mode || "exact";
       $("fKv").value = b.kv || "fp8";
-      $("fVision").value = b.vision || "dynamic";
+      $("fVision").value = b.vision === "off" ? "off" : "dynamic";
       $("fAnswerRoom").value = b.answer_room == null || b.answer_room === "" ? "auto" : String(b.answer_room);
       $("fVramRes").value = b.vram_reserve_mib ?? 450;
       $("fEngramCache").value = b.engram_cache_mib ?? 4096;
@@ -1970,12 +2056,6 @@
       $("fModelAlias").value = b.model_alias || "";
       $("fBasaltRef").value = b.ref || "";
       $("fUncensorScale").value = b.uncensor_scale ?? 1.0;
-      const uncHint = $("fUncensorHint");
-      if (uncHint) {
-        uncHint.textContent = uncEffective
-          ? `当前已启用无审查（强度 ×${scaleVal.toFixed(2).replace(/\.00$/, ".0")}）`
-          : "当前为原版 (Stock)，启动时不应用 Abliteration";
-      }
 
       $("fTemp").value = s.temperature ?? "";
       $("fTopP").value = s.top_p ?? "";
@@ -1993,41 +2073,59 @@
       updateDirtyIndicators();
     }
 
-    async function loadConfig() {
-      const r = await api("/_control/config");
-      const d = await r.json();
+    function applySavedConfigResponse(d) {
       if (d.meta) state.configMeta = d.meta;
       state.savedConfig = clone(d.config);
       state.draftConfig = clone(d.config);
       state.rawToml = d.toml || "";
-      state.configPath = d.path || "";
       $("rawTomlText").value = state.rawToml;
-      if (state.configPath) $("cfgPathHint").textContent = `配置文件路径：${state.configPath}`;
       syncFormFromDraft();
     }
 
+    async function loadConfig({ showError = false } = {}) {
+      try {
+        const r = await api("/_control/config");
+        const parsed = await readJsonSafe(r);
+        if (!parsed.ok || !parsed.data) throw new Error(parsed.data?.error?.message || `HTTP ${parsed.status}`);
+        const d = parsed.data;
+        state.configPath = d.path || "";
+        if (state.configPath) $("cfgPathHint").textContent = `配置文件路径：${state.configPath}`;
+        applySavedConfigResponse(d);
+        return true;
+      } catch (e) {
+        if (showError && e.message !== "unauthorized") toast("读取配置失败：" + e.message, "err", 5000);
+        return false;
+      }
+    }
+
     async function saveDraftConfig(afterAction) {
-      if (!state.draftConfig) return;
+      if (!state.draftConfig || state.busyAction) return;
+      if (state.invalidFields.size > 0) {
+        toast("请先修正标红的超范围参数再保存", "err", 4000);
+        return;
+      }
+      state.busyAction = true;
+      if (state.status) renderStatus(state.status);
+      updateDirtyIndicators();
+      let shouldRunAction = null;
       try {
         const r = await api("/_control/config", {
           method: "POST",
           body: JSON.stringify({ config: state.draftConfig }),
         });
-        const d = await r.json();
-        if (!r.ok) {
-          toast("保存失败：" + (d.error?.message || `HTTP ${r.status}`), "err", 6000);
+        const parsed = await readJsonSafe(r);
+        if (!parsed.ok || !parsed.data) {
+          toast("保存失败：" + (parsed.data?.error?.message || `HTTP ${parsed.status}`), "err", 6000);
           return;
         }
-        state.savedConfig = clone(d.config);
-        state.draftConfig = clone(d.config);
-        state.rawToml = d.toml || "";
-        $("rawTomlText").value = state.rawToml;
-        syncFormFromDraft();
+        const d = parsed.data;
+        applySavedConfigResponse(d);
         await loadClients();
 
         if (afterAction === "apply") {
-          const action = state.lastBaseState === "ready" ? "restart" : "start";
-          await runGpuAction(action);
+          if (state.lastBaseState === "ready") shouldRunAction = "restart";
+          else if (state.lastBaseState === "off") shouldRunAction = "start";
+          else toast("配置已保存，但 G4 当前正在切换状态，请稍后再操作。", "warn", 5000);
           return;
         }
         if (d.restart_required && state.lastBaseState === "ready") {
@@ -2037,29 +2135,50 @@
         }
       } catch (e) {
         if (e.message !== "unauthorized") toast("保存失败：" + e.message, "err", 6000);
+      } finally {
+        state.busyAction = false;
+        if (state.status) renderStatus(state.status);
+        updateDirtyIndicators();
       }
+      if (shouldRunAction) await runGpuAction(shouldRunAction);
     }
 
     async function saveRawToml() {
+      if (state.busyAction) return;
+      const hotSet = new Set(state.configMeta.hot_fields || DEFAULT_CONFIG_META.hot_fields);
+      const { hot, cold } = computeConfigDiff(state.savedConfig, state.draftConfig, hotSet);
+      if (hot.length > 0 || cold.length > 0) {
+        const ok = await askConfirm(
+          "覆盖未保存的表单改动？",
+          "上方可视化表单存在尚未保存的改动，直接保存原始 TOML 将覆盖这些改动。",
+          "继续保存 TOML",
+          false
+        );
+        if (!ok) return;
+      }
+      state.busyAction = true;
+      $("btnSaveRawToml").disabled = true;
+      updateDirtyIndicators();
       try {
         const r = await api("/_control/config", {
           method: "POST",
           body: JSON.stringify({ toml: $("rawTomlText").value }),
         });
-        const d = await r.json();
-        if (!r.ok) {
-          toast("TOML 校验失败：" + (d.error?.message || `HTTP ${r.status}`), "err", 6500);
+        const parsed = await readJsonSafe(r);
+        if (!parsed.ok || !parsed.data) {
+          toast("TOML 校验失败：" + (parsed.data?.error?.message || `HTTP ${parsed.status}`), "err", 6500);
           return;
         }
-        state.savedConfig = clone(d.config);
-        state.draftConfig = clone(d.config);
-        state.rawToml = d.toml || "";
-        $("rawTomlText").value = state.rawToml;
-        syncFormFromDraft();
+        const d = parsed.data;
+        applySavedConfigResponse(d);
         await loadClients();
         toast(d.restart_required ? "原始 TOML 已保存（含需重启 G4 的配置项）" : "原始 TOML 已保存并同步到表单", d.restart_required ? "warn" : "ok");
       } catch (e) {
         if (e.message !== "unauthorized") toast("保存失败：" + e.message, "err");
+      } finally {
+        state.busyAction = false;
+        $("btnSaveRawToml").disabled = false;
+        updateDirtyIndicators();
       }
     }
 
@@ -2078,25 +2197,44 @@
       return text.split(internalOrigin).join(location.origin);
     }
 
-    function renderClientView() {
+    function renderClientView(focusSelected = false) {
       const ep = state.clientsData?.endpoint || {};
       $("epBaseUrl").textContent = state.usePublicOrigin ? `${location.origin}/v1` : (ep.openai_base_url || "—");
       $("epModel").textContent = ep.model || "—";
       const list = state.clientsData?.clients || [];
-      const tablist = $("clientTablist");
-      tablist.innerHTML = list.map((c) => {
-        const sel = c.id === state.activeClientId;
-        return `<button type="button" class="tab-btn" role="tab" aria-selected="${sel}" data-cid="${esc(c.id)}">${esc(c.label)}</button>`;
-      }).join("");
-      tablist.querySelectorAll(".tab-btn").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.activeClientId = btn.dataset.cid;
-          renderClientView();
-        });
-      });
       const active = list.find((c) => c.id === state.activeClientId) || list[0];
       if (!active) return;
       state.activeClientId = active.id;
+
+      const tablist = $("clientTablist");
+      tablist.innerHTML = list.map((c) => {
+        const sel = c.id === state.activeClientId;
+        return `<button type="button" id="tab-${esc(c.id)}" class="tab-btn" role="tab" aria-selected="${sel}" aria-controls="clientPanel" tabindex="${sel ? "0" : "-1"}" data-cid="${esc(c.id)}">${esc(c.label)}</button>`;
+      }).join("");
+      const tabs = [...tablist.querySelectorAll(".tab-btn")];
+      tabs.forEach((btn, idx) => {
+        btn.addEventListener("click", () => {
+          state.activeClientId = btn.dataset.cid;
+          renderClientView(false);
+        });
+        btn.addEventListener("keydown", (e) => {
+          let nextIdx = -1;
+          if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+          else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          else if (e.key === "Home") nextIdx = 0;
+          else if (e.key === "End") nextIdx = tabs.length - 1;
+          if (nextIdx >= 0) {
+            e.preventDefault();
+            state.activeClientId = tabs[nextIdx].dataset.cid;
+            renderClientView(true);
+          }
+        });
+      });
+      if (focusSelected) {
+        const cur = tablist.querySelector('[aria-selected="true"]');
+        if (cur) cur.focus();
+      }
+      $("clientPanel").setAttribute("aria-labelledby", `tab-${active.id}`);
       $("clTitle").textContent = active.label;
       $("clSub").textContent = active.subtitle || "";
       $("clFileHint").textContent = active.file_hint ? `目标文件：${active.file_hint}` : "";
@@ -2105,20 +2243,26 @@
       $("clNotes").textContent = active.notes || "";
     }
 
-    async function loadClients() {
+    async function loadClients({ showError = false } = {}) {
       try {
         const r = await api("/_control/clients");
-        state.clientsData = await r.json();
+        const parsed = await readJsonSafe(r);
+        if (!parsed.ok || !parsed.data) throw new Error(parsed.data?.error?.message || `HTTP ${parsed.status}`);
+        state.clientsData = parsed.data;
         renderKeyMask();
         renderClientView();
-      } catch (_) {}
+      } catch (e) {
+        if (showError && e.message !== "unauthorized") toast("刷新客户端配置失败：" + e.message, "err", 4000);
+      }
     }
 
     /* ----- Usage & Logs View ----- */
-    async function loadUsage() {
+    async function loadUsage({ showError = false } = {}) {
       try {
         const r = await api("/_control/usage?days=14");
-        const u = await r.json();
+        const parsed = await readJsonSafe(r);
+        if (!parsed.ok || !parsed.data) throw new Error(parsed.data?.error?.message || `HTTP ${parsed.status}`);
+        const u = parsed.data;
         state.usageData = u;
         $("kpiMonthCu").textContent = `${Number(u.month_cu || 0).toFixed(2)} CU`;
         $("kpiTotals").textContent = `今日 ${Number(u.today_cu || 0).toFixed(2)} · 累计 ${Number(u.total_cu || 0).toFixed(1)} CU (${Number(u.total_hours || 0).toFixed(1)}h)`;
@@ -2156,10 +2300,12 @@
               </tr>
             `).join("")
           : `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:20px;">暂无历史会话记录</td></tr>`;
-      } catch (_) {}
+      } catch (e) {
+        if (showError && e.message !== "unauthorized") toast("刷新账单失败：" + e.message, "err", 4000);
+      }
     }
 
-    function renderFilteredLogs() {
+    function renderFilteredLogs(autoScroll = false) {
       const combined = (state.logsLocal || "(暂无本地代理日志)") + (state.logsVm ? `\n\n--- VM 远程日志 ---\n${state.logsVm}` : "");
       const q = state.logQuery.trim().toLowerCase();
       const lvl = state.logLevel;
@@ -2172,17 +2318,20 @@
       });
       const out = $("logOut");
       out.textContent = lines.length ? lines.join("\n") : "（当前筛选条件下无匹配日志）";
-      out.scrollTop = out.scrollHeight;
+      if (autoScroll) out.scrollTop = out.scrollHeight;
     }
 
-    async function loadLogs() {
+    async function loadLogs({ showError = false } = {}) {
       try {
         const r = await api("/_control/logs?vm=" + (state.includeVmLogs ? "1" : "0"));
-        const d = await r.json();
-        state.logsLocal = d.local || "";
-        state.logsVm = d.vm || "";
-        renderFilteredLogs();
-      } catch (_) {}
+        const parsed = await readJsonSafe(r);
+        if (!parsed.ok || !parsed.data) throw new Error(parsed.data?.error?.message || `HTTP ${parsed.status}`);
+        state.logsLocal = parsed.data.local || "";
+        state.logsVm = parsed.data.vm || "";
+        renderFilteredLogs(true);
+      } catch (e) {
+        if (showError && e.message !== "unauthorized") toast("刷新日志失败：" + e.message, "err", 4000);
+      }
     }
 
     /* ----- Bind Events ----- */
@@ -2237,8 +2386,9 @@
       const v = Number(e.target.value);
       state.draftConfig.basalt.uncensor_scale = v;
       state.draftConfig.basalt.uncensor = v > 0;
-      $("ovScaleLabel").textContent = `×${v.toFixed(2).replace(/\.00$/, ".0")}`;
       $("fUncensorScale").value = v;
+      setFieldValidity("fUncensorScale", true);
+      syncUncensorOverview();
       updateDirtyIndicators();
     });
 
@@ -2246,6 +2396,8 @@
       r.addEventListener("change", () => {
         if (!state.draftConfig) return;
         state.draftConfig.basalt.effort = r.value;
+        const effHint = $("ovEffortHint");
+        if (effHint) effHint.textContent = "控制思考深度，保存后无需重启 G4。";
         updateDirtyIndicators();
       });
     });
@@ -2264,8 +2416,8 @@
     });
 
     $("btnReloadOverview").addEventListener("click", async () => {
-      await loadConfig();
-      toast("已重新同步服务器配置", "info", 2200);
+      const ok = await loadConfig({ showError: true });
+      if (ok) toast("已重新同步服务器配置", "info", 2200);
     });
     const discardDraft = () => {
       if (!state.savedConfig) return;
@@ -2301,12 +2453,6 @@
         updateDirtyIndicators();
       });
     };
-    const numOrNull = (val, isInt = false) => {
-      const s = String(val).trim();
-      if (s === "") return null;
-      const n = isInt ? parseInt(s, 10) : parseFloat(s);
-      return Number.isFinite(n) ? n : null;
-    };
 
     function syncProfileRadios() {
       const prof = detectProfile(state.draftConfig?.basalt || {});
@@ -2330,44 +2476,97 @@
       }
     }
 
-    bindField("fMaxContext", (el) => { state.draftConfig.basalt.max_context = parseInt(el.value, 10) || 262144; });
-    bindField("fMaxRunning", (el) => { state.draftConfig.basalt.max_running = parseInt(el.value, 10) || 0; syncProfileRadios(); });
+    function setFieldValidity(id, valid) {
+      const el = $(id);
+      if (valid) {
+        state.invalidFields.delete(id);
+        el?.removeAttribute("aria-invalid");
+      } else {
+        state.invalidFields.add(id);
+        el?.setAttribute("aria-invalid", "true");
+      }
+    }
+
+    const bindNumField = (id, { isInt = false, min = -Infinity, max = Infinity, setter }) => {
+      const el = $(id);
+      el.addEventListener("input", () => {
+        if (!state.draftConfig) return;
+        const s = el.value.trim();
+        const n = s === "" ? NaN : Number(s);
+        const valid = Number.isFinite(n) && (!isInt || Number.isInteger(n)) && n >= min && n <= max;
+        setFieldValidity(id, valid);
+        if (valid) setter(n);
+        updateDirtyIndicators();
+      });
+    };
+
+    const bindOptNumField = (id, { isInt = false, min = -Infinity, max = Infinity, setter }) => {
+      const el = $(id);
+      el.addEventListener("input", () => {
+        if (!state.draftConfig) return;
+        const s = el.value.trim();
+        if (s === "") {
+          setFieldValidity(id, true);
+          setter(null);
+        } else {
+          const n = Number(s);
+          const valid = Number.isFinite(n) && (!isInt || Number.isInteger(n)) && n >= min && n <= max;
+          setFieldValidity(id, valid);
+          if (valid) setter(n);
+        }
+        updateDirtyIndicators();
+      });
+    };
+
+    bindField("fMaxContext", (el) => {
+      const n = parseInt(el.value, 10);
+      if (Number.isFinite(n)) state.draftConfig.basalt.max_context = n;
+    });
+    bindNumField("fMaxRunning", { isInt: true, min: 0, max: 64, setter: (n) => { state.draftConfig.basalt.max_running = n; syncProfileRadios(); } });
     bindField("fRoutingMode", (el) => { state.draftConfig.basalt.routing_mode = el.value; syncProfileRadios(); });
     bindField("fKv", (el) => { state.draftConfig.basalt.kv = el.value; });
     bindField("fVision", (el) => { state.draftConfig.basalt.vision = el.value; });
     bindField("fAnswerRoom", (el) => {
       const v = el.value.trim().toLowerCase();
-      state.draftConfig.basalt.answer_room = (v === "" || v === "auto") ? "auto" : v;
+      if (v === "" || v === "auto") {
+        setFieldValidity("fAnswerRoom", true);
+        state.draftConfig.basalt.answer_room = "auto";
+      } else {
+        const valid = /^\d+$/.test(v) && Number(v) >= 0 && Number(v) <= 65536;
+        setFieldValidity("fAnswerRoom", valid);
+        if (valid) state.draftConfig.basalt.answer_room = String(Number(v));
+      }
     });
-    bindField("fVramRes", (el) => { state.draftConfig.basalt.vram_reserve_mib = parseInt(el.value, 10) || 0; syncProfileRadios(); });
-    bindField("fEngramCache", (el) => { state.draftConfig.basalt.engram_cache_mib = parseInt(el.value, 10) || 0; });
-    bindField("fConvCache", (el) => { state.draftConfig.basalt.conv_cache_mib = parseInt(el.value, 10) || 0; });
+    bindNumField("fVramRes", { isInt: true, min: 256, max: 16384, setter: (n) => { state.draftConfig.basalt.vram_reserve_mib = n; syncProfileRadios(); } });
+    bindNumField("fEngramCache", { isInt: true, min: 0, max: 4096, setter: (n) => { state.draftConfig.basalt.engram_cache_mib = n; } });
+    bindNumField("fConvCache", { isInt: true, min: 0, max: 131072, setter: (n) => { state.draftConfig.basalt.conv_cache_mib = n; } });
     bindField("fModelAlias", (el) => { state.draftConfig.basalt.model_alias = el.value.trim(); });
     bindField("fBasaltRef", (el) => { state.draftConfig.basalt.ref = el.value.trim(); });
-    bindField("fUncensorScale", (el) => {
-      const v = parseFloat(el.value);
-      if (Number.isFinite(v)) {
+    bindNumField("fUncensorScale", {
+      min: 0,
+      max: 2,
+      setter: (v) => {
         state.draftConfig.basalt.uncensor_scale = v;
         state.draftConfig.basalt.uncensor = v > 0;
         syncUncensorOverview();
-      }
+      },
     });
 
-    bindField("fTemp", (el) => { state.draftConfig.basalt.sampling.temperature = numOrNull(el.value); });
-    bindField("fTopP", (el) => { state.draftConfig.basalt.sampling.top_p = numOrNull(el.value); });
-    bindField("fTopK", (el) => { state.draftConfig.basalt.sampling.top_k = numOrNull(el.value, true); });
-    bindField("fMinP", (el) => { state.draftConfig.basalt.sampling.min_p = numOrNull(el.value); });
-    bindField("fPresPen", (el) => { state.draftConfig.basalt.sampling.presence_penalty = numOrNull(el.value); });
+    bindOptNumField("fTemp", { min: 0, max: 2, setter: (v) => { state.draftConfig.basalt.sampling.temperature = v; } });
+    bindOptNumField("fTopP", { min: 0, max: 1, setter: (v) => { state.draftConfig.basalt.sampling.top_p = v; } });
+    bindOptNumField("fTopK", { isInt: true, min: 0, max: 1000, setter: (v) => { state.draftConfig.basalt.sampling.top_k = v; } });
+    bindOptNumField("fMinP", { min: 0, max: 1, setter: (v) => { state.draftConfig.basalt.sampling.min_p = v; } });
+    bindOptNumField("fPresPen", { min: -2, max: 2, setter: (v) => { state.draftConfig.basalt.sampling.presence_penalty = v; } });
 
-    bindField("fIdleMin", (el) => { state.draftConfig.colab.idle_min = parseFloat(el.value) || 20; });
-    bindField("fMaxHours", (el) => { state.draftConfig.colab.max_hours = parseFloat(el.value) || 6; });
-    bindField("fMinBal", (el) => { state.draftConfig.colab.min_balance = parseFloat(el.value) || 0; });
-    bindField("fWaitGpuMin", (el) => { state.draftConfig.colab.wait_gpu_min = parseFloat(el.value) || 0; });
-    bindField("fOrphanBoot", (el) => { state.draftConfig.colab.orphan_boot_s = parseFloat(el.value) || 0; });
+    bindNumField("fIdleMin", { min: 0.01, max: 120, setter: (n) => { state.draftConfig.colab.idle_min = n; } });
+    bindNumField("fMaxHours", { min: 0.001, max: 24, setter: (n) => { state.draftConfig.colab.max_hours = n; } });
+    bindNumField("fMinBal", { min: 0, max: 100000, setter: (n) => { state.draftConfig.colab.min_balance = n; } });
+    bindNumField("fWaitGpuMin", { min: 0, max: 1440, setter: (n) => { state.draftConfig.colab.wait_gpu_min = n; } });
+    bindNumField("fOrphanBoot", { min: 0.5, max: 600, setter: (n) => { state.draftConfig.colab.orphan_boot_s = n; } });
     bindField("fStrictModel", (el) => { state.draftConfig.proxy.strict_model = el.checked; });
 
     // Clients controls
-    $("btnRefreshClients").addEventListener("click", loadClients);
+    $("btnRefreshClients").addEventListener("click", () => loadClients({ showError: true }));
     $("chkPublicOrigin")?.addEventListener("change", (e) => {
       state.usePublicOrigin = e.target.checked;
       renderClientView();
@@ -2388,13 +2587,13 @@
     });
 
     // Usage & Logs controls
-    $("btnRefreshUsage").addEventListener("click", loadUsage);
-    $("btnRefreshLogs").addEventListener("click", loadLogs);
+    $("btnRefreshUsage").addEventListener("click", () => loadUsage({ showError: true }));
+    $("btnRefreshLogs").addEventListener("click", () => loadLogs({ showError: true }));
     $("btnCopyLogs").addEventListener("click", (e) => copyRaw($("logOut").textContent, e.currentTarget));
-    $("chkVmLogs").addEventListener("change", (e) => { state.includeVmLogs = e.target.checked; loadLogs(); });
-    $("logSearch").addEventListener("input", (e) => { state.logQuery = e.target.value; renderFilteredLogs(); });
+    $("chkVmLogs").addEventListener("change", (e) => { state.includeVmLogs = e.target.checked; loadLogs({ showError: true }); });
+    $("logSearch").addEventListener("input", (e) => { state.logQuery = e.target.value; renderFilteredLogs(false); });
     shadow.querySelectorAll('input[name="logLevel"]').forEach((r) => {
-      r.addEventListener("change", () => { state.logLevel = r.value; renderFilteredLogs(); });
+      r.addEventListener("change", () => { state.logLevel = r.value; renderFilteredLogs(false); });
     });
 
     (document.body || document.documentElement).appendChild(host);
