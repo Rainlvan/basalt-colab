@@ -38,13 +38,21 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(m.pack_model_id, config.DEFAULT_MODEL_ALIAS)
         self.assertEqual(m.pack_model_id, "DeepSeek-V4.1-Flash-1214-UD-IQ1_M")
         self.assertIsNotNone(m.pack("ud-iq1_m"))
+        self.assertIsNotNone(m.pack("stq-2.25"))
+        self.assertIsNotNone(m.pack("stq-2.75"))
+        self.assertIsNotNone(m.pack("xylolabs-stq-2.7"))
         self.assertIsNotNone(m.pack("ud-iq2_xxs"))
         self.assertIsNotNone(m.pack("1017-ud-iq1_m"))
         self.assertIsNone(m.pack("ud-q2_k_xl"))
         self.assertIn("1214-UD-IQ1_M.basalt", m.pack("ud-iq1_m").url)
+        self.assertIn("1214-STQ-2.250bpw.basalt", m.pack("stq-2.25").url)
+        self.assertIn("1214-STQ-2.750bpw.basalt", m.pack("stq-2.75").url)
+        self.assertIn("1214-STQ-2.7bpw.basalt", m.pack("xylolabs-stq-2.7").url)
         self.assertIn("UD-IQ2_XXS.basalt", m.pack("ud-iq2_xxs").url)
         # Per-pack abliteration: 1214 uses 1214 edit, 1017 packs use 1017 edit, custom detects 1017 vs 1214
         u1214, s1214 = m.abliteration_for("ud-iq1_m")
+        for q1214 in ("stq-2.25", "stq-2.75", "xylolabs-stq-2.7"):
+            self.assertEqual(m.abliteration_for(q1214), (u1214, s1214))
         u1017_xxs, s1017_xxs = m.abliteration_for("ud-iq2_xxs")
         u1017_iq1, s1017_iq1 = m.abliteration_for("1017-ud-iq1_m")
         u_cust_1017, s_cust_1017 = m.abliteration_for("custom", "https://example.test/DeepSeek-V4.1-Flash-1017-X.basalt")
@@ -98,8 +106,39 @@ class ConfigAndUnitTests(unittest.TestCase):
             [32768, 262144, 524288, 1048576, 5120, None, None, None],
         )
         self.assertEqual(
-            [config.quant_value(v) for v in ("iq1_m", "1214-ud-iq1_m", "1017-ud-iq1_m", "UD-IQ2_XXS", "q2_k_xl", "custom", "nvfp4")],
-            ["ud-iq1_m", "ud-iq1_m", "1017-ud-iq1_m", "ud-iq2_xxs", None, "custom", None],
+            [
+                config.quant_value(v)
+                for v in (
+                    "iq1_m",
+                    "1214-ud-iq1_m",
+                    "stq-2.25",
+                    "stq-2.250bpw",
+                    "stq-2.75",
+                    "florian-stq-2.75",
+                    "xylolabs-stq-2.7",
+                    "stq-2.7",
+                    "1017-ud-iq1_m",
+                    "UD-IQ2_XXS",
+                    "q2_k_xl",
+                    "custom",
+                    "nvfp4",
+                )
+            ],
+            [
+                "ud-iq1_m",
+                "ud-iq1_m",
+                "stq-2.25",
+                "stq-2.25",
+                "stq-2.75",
+                "stq-2.75",
+                "xylolabs-stq-2.7",
+                "xylolabs-stq-2.7",
+                "1017-ud-iq1_m",
+                "ud-iq2_xxs",
+                None,
+                "custom",
+                None,
+            ],
         )
 
         # Validation rejects out-of-range values
@@ -140,6 +179,19 @@ class ConfigAndUnitTests(unittest.TestCase):
         cmd = colab.boot_cmd(bv)
         self.assertIn("setsid nohup bash vm/boot.sh", cmd)
         self.assertNotIn("libpin.so", cmd)
+
+        # 1214 STQ presets resolve expected aliases, URLs, and stock/uncensored flags
+        for q, alias, url_part in (
+            ("stq-2.25", "DeepSeek-V4.1-Flash-1214-STQ-2.25bpw", "1214-STQ-2.250bpw.basalt"),
+            ("stq-2.75", "DeepSeek-V4.1-Flash-1214-STQ-2.75bpw", "1214-STQ-2.750bpw.basalt"),
+            ("xylolabs-stq-2.7", "DeepSeek-V4.1-Flash-1214-Xylolabs-STQ-2.7bpw", "1214-STQ-2.7bpw.basalt"),
+        ):
+            scfg = config.Config()
+            scfg.basalt.quant = q
+            scfg.basalt.uncensor = False
+            sbv = scfg.boot_vars(manifest=m)
+            self.assertEqual((sbv["MODEL_QUANT"], sbv["MODEL_ALIAS"], sbv["UNCENSOR"]), (q, alias, "0"))
+            self.assertIn(url_part, sbv["MODEL_URL"])
 
         # Custom quant requires explicit self-hosted pack_url
         cust = config.Config()
@@ -386,6 +438,16 @@ class ConfigAndUnitTests(unittest.TestCase):
                 ("ssd+hybrid", "/content/model.basalt", "/mnt/ram/engram.bin", "/content/engram_tail.bin", False),
             )
 
+            # Real 1214 STQ preset storage plans on Colab G4 (96 GiB VRAM, 176.9 GiB RAM, 220 GiB disk)
+            p_stq225 = bj.plan_storage(int(160.9 * GIB), int(150.21 * GIB), ram_total_gib=176.9, disk_free_gib=220.0, vram_gib=96.0)
+            self.assertEqual((p_stq225["stage_mode"], p_stq225["parallel_tail"]), ("ram+hybrid", True))
+            p_stq275 = bj.plan_storage(int(192.54 * GIB), int(150.21 * GIB), ram_total_gib=176.9, disk_free_gib=220.0, vram_gib=96.0)
+            self.assertEqual((p_stq275["stage_mode"], p_stq275["parallel_tail"]), ("ssd+hybrid", False))
+            p_xylo27 = bj.plan_storage(int(188.8 * GIB), int(125.89 * GIB), ram_total_gib=176.9, disk_free_gib=220.0, vram_gib=96.0)
+            self.assertEqual((p_xylo27["stage_mode"], p_xylo27["parallel_tail"]), ("ssd+hybrid", False))
+            for qk in ("stq-2.25", "stq-2.75", "xylolabs-stq-2.7"):
+                self.assertIn(qk, bj.PACKS)
+
             with self.assertRaises(RuntimeError):
                 bj.plan_storage(int(294.2 * GIB), int(104.4 * GIB), ram_total_gib=176.9, disk_free_gib=236.0, vram_gib=95.6)
 
@@ -408,6 +470,94 @@ class ConfigAndUnitTests(unittest.TestCase):
             self.assertEqual([(p[1], p[5], round(p[7], 6)) for p in plan],
                              [("blk.0.attn_output_b.weight", 131072, 0.6),
                               ("blk.1.ffn_down_shexp.weight", 131072 + 4096, 0.9)])
+
+            # MXFP8 (type_id=46, 132 bytes per 128 values -> 264 bytes/row for ne0=256) plans cleanly
+            meta_mxfp8 = {"tensors": {
+                "blk.0.attn_output_b.weight": {"section": "gguf", "offset": 0, "bytes": 264 * dim, "shape": [256, dim], "type_id": 46},
+                "blk.1.ffn_down_shexp.weight": {"section": "gguf", "offset": 4096, "bytes": 264 * dim, "shape": [256, dim], "type_id": 46},
+            }}
+            _, _, _, plan_mxfp8 = ab.build_plan_from_meta("/mnt/ram/model.basalt", secs, meta_mxfp8, str(npz), scale_mult=1.0)
+            self.assertEqual([(p[1], p[2], p[6]) for p in plan_mxfp8],
+                             [("blk.0.attn_output_b.weight", 46, 264 * dim),
+                              ("blk.1.ffn_down_shexp.weight", 46, 264 * dim)])
+
+            # When Linux gcc is available (e.g. CI / Colab / Docker), compile abliterate.c and verify MXFP8 in-place edit
+            gcc = shutil.which("gcc")
+            if sys.platform.startswith("linux") and gcc:
+                import math
+                import random
+
+                ab_bin = self.tmp / "abliterate"
+                subprocess.run(
+                    [gcc, "-Wall", "-Wextra", "-Werror", "-O2", "-fopenmp", "-DABLITERATE_STANDALONE",
+                     str(self.p.vm_dir / "abliterate.c"), "-lm", "-o", str(ab_bin)],
+                    check=True, capture_output=True, text=True,
+                )
+                rng = random.Random(123)
+                mdim, mne0 = 128, 256
+                mq0 = [rng.gauss(0.0, 1.0) for _ in range(mdim)]
+                mn0 = math.sqrt(sum(x * x for x in mq0))
+                mq0 = [x / mn0 for x in mq0]
+                mq1 = [rng.gauss(0.0, 1.0) for _ in range(mdim)]
+                mdot = sum(a * b for a, b in zip(mq0, mq1, strict=True))
+                mq1 = [b - mdot * a for a, b in zip(mq0, mq1, strict=True)]
+                mn1 = math.sqrt(sum(x * x for x in mq1))
+                mq1 = [x / mn1 for x in mq1]
+                raw_mx = bytearray()
+                for r in range(mdim):
+                    for blk_i in range(mne0 // 128):
+                        ds = [0xFF if (r == 0 and blk_i == 0 and s == 0) else 122 for s in range(4)]
+                        qs = [((rng.randint(0, 1) << 7) | rng.randint(0, 100)) for _ in range(128)]
+                        raw_mx.extend(ds)
+                        raw_mx.extend(qs)
+                raw_mx_orig = bytes(raw_mx)
+                mpack = self.tmp / "mxfp8.basalt"
+                mnpz = self.tmp / "mxfp8_edit.npz"
+                mmeta = json.dumps({"tensors": {
+                    "blk.0.attn_output_b.weight": {
+                        "section": "gguf", "offset": 0, "bytes": len(raw_mx_orig),
+                        "shape": [mne0, mdim], "type_id": 46,
+                    },
+                }}).encode()
+                mgoff = 65536 + ((len(mmeta) + 4095) // 4096) * 4096
+                mhdr = bytearray(65536)
+                struct.pack_into("<8sIIQ", mhdr, 0, b"BASALTMF", 2, 2, mgoff + len(raw_mx_orig))
+                struct.pack_into("<64sQQ", mhdr, 64, b"meta", 65536, len(mmeta))
+                struct.pack_into("<64sQQ", mhdr, 192, b"gguf", mgoff, len(raw_mx_orig))
+                with mpack.open("wb") as mf:
+                    mf.write(mhdr)
+                    mf.write(mmeta)
+                    mf.write(b"\x00" * (mgoff - 65536 - len(mmeta)))
+                    mf.write(raw_mx_orig)
+                with zipfile.ZipFile(mnpz, "w") as zf:
+                    zf.writestr("Q.npy", npy((mdim, 2), True, mq0 + mq1))
+                    zf.writestr("scales.npy", npy((1, 2), False, [1.6, 0.0]))
+                res_ab = subprocess.run(
+                    [sys.executable, str(self.p.vm_dir / "abliterate_basalt.py"),
+                     str(mpack), str(mnpz), str(ab_bin), "--scale", "1.0"],
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertIn("type=mxfp8", res_ab.stdout)
+                self.assertIn("target=0.6000", res_ab.stdout)
+                m_actual = re.search(r"actual=([0-9]+\.[0-9]+)", res_ab.stdout)
+                self.assertIsNotNone(m_actual, res_ab.stdout)
+                self.assertLess(abs(float(m_actual.group(1)) - 0.6), 0.05, res_ab.stdout)
+                with mpack.open("rb") as mf:
+                    mf.seek(mgoff)
+                    raw_mx_after = mf.read(len(raw_mx_orig))
+                self.assertNotEqual(raw_mx_after, raw_mx_orig)
+                for blk_i in range(len(raw_mx_orig) // 132):
+                    self.assertEqual(raw_mx_after[blk_i * 132 : blk_i * 132 + 4], raw_mx_orig[blk_i * 132 : blk_i * 132 + 4])
+                self.assertEqual(raw_mx_after[4:36], raw_mx_orig[4:36])
+
+                # Reject negative/zero dimensions or offsets cleanly
+                bad_q = self.tmp / "bad_q.bin"
+                bad_q.write_bytes(struct.pack("<q", mdim) + struct.pack(f"<{mdim * 2}d", *(mq0 + mq1)))
+                bad_plan = self.tmp / "bad_plan.txt"
+                bad_plan.write_text(f"{mpack}\tblk.0.attn_output_b.weight\t46\t-128\t{mdim}\t0\t16896\t1.0\n", encoding="utf-8")
+                res_bad = subprocess.run([str(ab_bin), str(bad_q), str(bad_plan)], capture_output=True, text=True)
+                self.assertNotEqual(res_bad.returncode, 0)
+                self.assertIn("invalid dimensions/offset", res_bad.stderr)
         finally:
             sys.path.remove(str(self.p.vm_dir))
 
@@ -591,6 +741,18 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertIn(b"<!doctype html>", html.lower())
         self.assertIn(b"/_control/events", html)
         self.assertIn(b"basalt-colab", html)
+        for marker in (
+            b"stq-2.25",
+            b"stq-2.75",
+            b"xylolabs-stq-2.7",
+            b'id="qUncensor"',
+            b"onQuantChange",
+            b"onUncensorChange",
+            b"uncensor_scale",
+            b"outline: 2px solid var(--cyan)",
+        ):
+            self.assertIn(marker, html)
+        self.assertNotIn(b"var(--blue)", html)
 
         # Strict argparse subparsers: valid combos & typo rejection
         parser = build_parser()
@@ -696,6 +858,32 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(cfg.basalt.quant, "ud-iq1_m")
         with self.assertRaises(config.ConfigError):
             config.BootOverrides(quant="bogus").apply_to(cfg, manifest=m)
+
+        # Switching away from custom clears stale pack_url across set_config_value, BootOverrides, and apply_env
+        custom_cfg = config.Config()
+        custom_cfg.basalt.quant = "custom"
+        custom_cfg.basalt.pack_url = "https://example.test/custom.basalt"
+        switched_set, _, _ = config.set_config_value(custom_cfg, "quant", "stq-2.25")
+        self.assertEqual((switched_set.basalt.quant, switched_set.basalt.pack_url), ("stq-2.25", ""))
+        self.assertIn("1214-STQ-2.250bpw.basalt", switched_set.basalt.resolved_pack_url(m))
+        switched_ov = config.BootOverrides(quant="stq-2.75").apply_to(custom_cfg, manifest=m)
+        self.assertEqual((switched_ov.basalt.quant, switched_ov.basalt.pack_url), ("stq-2.75", ""))
+        self.assertIn("1214-STQ-2.750bpw.basalt", switched_ov.basalt.resolved_pack_url(m))
+        kept_ov = config.BootOverrides(quant="stq-2.75", pack_url="https://example.test/mirror.basalt").apply_to(custom_cfg, manifest=m)
+        self.assertEqual(kept_ov.basalt.pack_url, "https://example.test/mirror.basalt")
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"BASALT_COLAB_QUANT": "xylolabs-stq-2.7"}, clear=False):
+            os.environ.pop("BASALT_COLAB_PACK_URL", None)
+            switched_env = config.apply_env_overrides(custom_cfg)
+        self.assertEqual((switched_env.basalt.quant, switched_env.basalt.pack_url), ("xylolabs-stq-2.7", ""))
+        with mock.patch.dict(
+            os.environ,
+            {"BASALT_COLAB_QUANT": "xylolabs-stq-2.7", "BASALT_COLAB_PACK_URL": "https://example.test/m.basalt"},
+            clear=False,
+        ):
+            kept_env = config.apply_env_overrides(custom_cfg)
+        self.assertEqual(kept_env.basalt.pack_url, "https://example.test/m.basalt")
 
         # HOT_FIELDS-driven apply_hot_from, hot_snapshot, and overlay_hot_dict
         overlaid = cfg.overlay_hot_dict({"effort": "max", "idle_min": 45, "orphan_boot_s": 60, "strict_model": True})

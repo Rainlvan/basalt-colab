@@ -45,7 +45,7 @@ from basalt_colab.manifest import Manifest
 from basalt_colab.paths import IS_WIN, Paths
 from basalt_colab.usage import UsageLedger
 
-BOOT_TIMEOUT = 1500
+BOOT_TIMEOUT = 2400
 FAIL_COOLDOWN = 60
 KEEPALIVE_S = 5
 UPSTREAM_TIMEOUT = 3600

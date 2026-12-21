@@ -16,6 +16,12 @@ import argparse, ctypes, json, os, shlex, struct, sys, tempfile, urllib.request
 PACKS = {
     'iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt',
     'ud-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt',
+    'stq-2.25': 'https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt',
+    'stq-2.250bpw': 'https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt',
+    'stq-2.75': 'https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt',
+    'stq-2.750bpw': 'https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt',
+    'xylolabs-stq-2.7': 'https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-2.7bpw.basalt',
+    'stq-2.7': 'https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-2.7bpw.basalt',
     '1017-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt',
     '1017-ud-iq1_m': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt',
     'iq2_xxs': 'https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt',

@@ -16,6 +16,39 @@
       "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
       "description": "1214 · 1-bit Dynamic V3.1 · 100% VRAM+RAM resident (default, parallel tool calls, 0 SSD bottleneck)"
     },
+    "stq-2.25": {
+      "url": "https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt",
+      "model_alias": "DeepSeek-V4.1-Flash-1214-STQ-2.25bpw",
+      "size_gb": 334,
+      "kld": 0.0912,
+      "top1": 90.55,
+      "estimated_speed_tok_s": 108.0,
+      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
+      "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
+      "description": "1214 · STQ 2.25bpw (native MXFP8 trunk) · daily sweet spot, ram+hybrid (~4-4.5m boot), 10-domain Top-1 95.35% (coding 97.1-98.5%)"
+    },
+    "stq-2.75": {
+      "url": "https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt",
+      "model_alias": "DeepSeek-V4.1-Flash-1214-STQ-2.75bpw",
+      "size_gb": 368,
+      "kld": 0.0519,
+      "top1": 92.76,
+      "estimated_speed_tok_s": 95.0,
+      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
+      "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
+      "description": "1214 · STQ 2.75bpw (native MXFP8 trunk) · G4 max quality (10-domain Top-1 96.71%, KLD 0.0185), ssd+hybrid (~17-18m boot)"
+    },
+    "xylolabs-stq-2.7": {
+      "url": "https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-Basalt/resolve/main/DeepSeek-V4.1-Flash-1214-STQ-2.7bpw.basalt",
+      "model_alias": "DeepSeek-V4.1-Flash-1214-Xylolabs-STQ-2.7bpw",
+      "size_gb": 338,
+      "kld": 0.0952,
+      "top1": 90.80,
+      "estimated_speed_tok_s": 95.0,
+      "abliteration_url": "https://huggingface.co/mrfakename/DeepSeek-V4.1-Flash-1214-abliterated/resolve/3c7192a49e3babdabdab4df1a7b60ccd4e2e96a7/abliteration-edit.npz",
+      "abliteration_sha256": "a9260cd27c35e3a363bac0b279e8f56557155ae85b5ed17de37d3bd33b8e76f4",
+      "description": "1214 · Xylolabs STQ 2.7bpw (Q8_0 trunk + Q5_K Engram) · Q8_0 abliteration fallback, ssd+hybrid (~15-16m boot)"
+    },
     "ud-iq2_xxs": {
       "url": "https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt/resolve/main/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt",
       "model_alias": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",

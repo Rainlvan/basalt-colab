@@ -33,6 +33,26 @@ QUANT_ALIASES = {
     "1214-iq1_m": "ud-iq1_m",
     "1214-ud-iq1_m": "ud-iq1_m",
     "1214_ud_iq1_m": "ud-iq1_m",
+    "stq-2.25": "stq-2.25",
+    "stq_2.25": "stq-2.25",
+    "stq-2.250": "stq-2.25",
+    "stq-2.25bpw": "stq-2.25",
+    "stq-2.250bpw": "stq-2.25",
+    "1214-stq-2.25": "stq-2.25",
+    "florian-stq-2.25": "stq-2.25",
+    "stq-2.75": "stq-2.75",
+    "stq_2.75": "stq-2.75",
+    "stq-2.750": "stq-2.75",
+    "stq-2.75bpw": "stq-2.75",
+    "stq-2.750bpw": "stq-2.75",
+    "1214-stq-2.75": "stq-2.75",
+    "florian-stq-2.75": "stq-2.75",
+    "xylolabs-stq-2.7": "xylolabs-stq-2.7",
+    "xylolabs_stq_2.7": "xylolabs-stq-2.7",
+    "xylolabs-2.7": "xylolabs-stq-2.7",
+    "xylolabs": "xylolabs-stq-2.7",
+    "stq-2.7": "xylolabs-stq-2.7",
+    "stq-2.7bpw": "xylolabs-stq-2.7",
     "1017-iq1_m": "1017-ud-iq1_m",
     "1017-ud-iq1_m": "1017-ud-iq1_m",
     "1017_ud_iq1_m": "1017-ud-iq1_m",
@@ -44,6 +64,9 @@ QUANT_ALIASES = {
 
 QUANT_DEFAULT_MODEL_ALIAS = {
     "ud-iq1_m": "DeepSeek-V4.1-Flash-1214-UD-IQ1_M",
+    "stq-2.25": "DeepSeek-V4.1-Flash-1214-STQ-2.25bpw",
+    "stq-2.75": "DeepSeek-V4.1-Flash-1214-STQ-2.75bpw",
+    "xylolabs-stq-2.7": "DeepSeek-V4.1-Flash-1214-Xylolabs-STQ-2.7bpw",
     "ud-iq2_xxs": "DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS",
     "1017-ud-iq1_m": "DeepSeek-V4.1-Flash-1017-UD-IQ1_M",
     "custom": "DeepSeek-V4.1-Flash-1214-Custom",
@@ -51,7 +74,15 @@ QUANT_DEFAULT_MODEL_ALIAS = {
 
 DEFAULT_QUANT = "ud-iq1_m"
 DEFAULT_MODEL_ALIAS = QUANT_DEFAULT_MODEL_ALIAS[DEFAULT_QUANT]
-VALID_QUANTS = ("ud-iq1_m", "ud-iq2_xxs", "1017-ud-iq1_m", "custom")
+VALID_QUANTS = (
+    "ud-iq1_m",
+    "stq-2.25",
+    "stq-2.75",
+    "xylolabs-stq-2.7",
+    "ud-iq2_xxs",
+    "1017-ud-iq1_m",
+    "custom",
+)
 VALID_DRAFT_EXPERTS = (0, 32, 64, 96, 128)
 VALID_ROUTING_MODES = ("exact", "balanced")
 ROUTING_MODE_FLAGS: dict[str, dict[str, Any]] = {
@@ -79,7 +110,7 @@ class ConfigError(ValueError):
 
 
 def quant_value(text: str) -> str | None:
-    """Normalizes quantization preset names (ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, custom)."""
+    """Normalizes quantization preset names (ud-iq1_m, stq-2.25, stq-2.75, xylolabs-stq-2.7, ud-iq2_xxs, 1017-ud-iq1_m, custom)."""
     return QUANT_ALIASES.get(str(text).strip().lower())
 
 
@@ -566,6 +597,8 @@ def apply_env_overrides(cfg: Config) -> Config:
         if q is None:
             raise ConfigError(f"invalid BASALT_COLAB_QUANT: {env['BASALT_COLAB_QUANT']!r}")
         c.basalt.quant = q
+        if q != "custom" and not env.get("BASALT_COLAB_PACK_URL"):
+            c.basalt.pack_url = ""
     if env.get("BASALT_COLAB_PACK_URL"):
         c.basalt.pack_url = env["BASALT_COLAB_PACK_URL"].strip()
     if env.get("BASALT_COLAB_REF"):
@@ -757,6 +790,10 @@ def set_config_value(cfg: Config, key: str, raw_value: str) -> tuple[Config, str
     else:
         sec, field_name = parts[0], parts[1]
         data[sec][field_name] = "" if (field_name in ("pack_url", "ref", "model_alias") and val_str in ("-", "none", "auto")) else val_str
+        if canonical == "basalt.quant":
+            q = quant_value(data["basalt"]["quant"])
+            if q and q != "custom":
+                data["basalt"]["pack_url"] = ""
     updated = Config.from_dict(data)
     return updated, canonical, _flatten(updated.to_dict())[canonical]
 
@@ -823,8 +860,10 @@ class BootOverrides:
         if self.quant is not None:
             q = quant_value(self.quant)
             if not q:
-                raise ConfigError(f"invalid --quant {self.quant!r} (expected ud-iq1_m, ud-iq2_xxs, 1017-ud-iq1_m, or custom)")
+                raise ConfigError(f"invalid --quant {self.quant!r} (expected {', '.join(VALID_QUANTS)})")
             want.basalt.quant = q
+            if q != "custom" and self.pack_url is None:
+                want.basalt.pack_url = ""
         if self.pack_url is not None:
             want.basalt.pack_url = self.pack_url.strip()
         if self.uncensor_scale is not None:

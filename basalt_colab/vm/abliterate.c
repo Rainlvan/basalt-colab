@@ -1,6 +1,6 @@
-// In-place rank-2 directional ablation (W' = W - s * Q * (Q^T * W)) on GGUF tensors via libggml-base.
-// Uses original block scales + unbiased stochastic rounding for Q6_K, Q5_K, and Q8_0 so small low-rank edits
-// are not erased by round-to-nearest quantization while preserving Unsloth's imatrix-calibrated block scales.
+// In-place rank-2 directional ablation (W' = W - s * Q * (Q^T * W)) on GGUF/Basalt tensors.
+// Uses original block scales + unbiased stochastic rounding for Q6_K, Q5_K, Q8_0, and MXFP8 so small low-rank edits
+// are not erased by round-to-nearest quantization while preserving calibrated block scales.
 // Falls back to ggml_quantize_chunk for floating-point or other supported ggml types.
 // Usage: abliterate Q_BIN PLAN_TXT
 #define _FILE_OFFSET_BITS 64
@@ -20,10 +20,11 @@
 
 #ifdef ABLITERATE_STANDALONE
 enum ggml_type {
-    GGML_TYPE_F32  = 0,
-    GGML_TYPE_Q8_0 = 8,
-    GGML_TYPE_Q5_K = 13,
-    GGML_TYPE_Q6_K = 14,
+    GGML_TYPE_F32   = 0,
+    GGML_TYPE_Q8_0  = 8,
+    GGML_TYPE_Q5_K  = 13,
+    GGML_TYPE_Q6_K  = 14,
+    GGML_TYPE_MXFP8 = 46,
 };
 
 static inline float ggml_fp16_to_fp32(uint16_t h) {
@@ -51,29 +52,63 @@ static inline float ggml_fp16_to_fp32(uint16_t h) {
 }
 
 static inline int ggml_quantize_requires_imatrix(enum ggml_type type) {
-    return !(type == GGML_TYPE_F32 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K);
+    return !(type == GGML_TYPE_F32 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K ||
+             type == GGML_TYPE_Q6_K || type == GGML_TYPE_MXFP8);
 }
 
 static inline size_t ggml_row_size(enum ggml_type type, int64_t ne0) {
+    if (ne0 <= 0) {
+        return 0;
+    }
     switch (type) {
-        case GGML_TYPE_F32:  return (size_t) ne0 * sizeof(float);
-        case GGML_TYPE_Q8_0: return (size_t) (ne0 / 32)  * 34;
-        case GGML_TYPE_Q5_K: return (size_t) (ne0 / 256) * 176;
-        case GGML_TYPE_Q6_K: return (size_t) (ne0 / 256) * 210;
+        case GGML_TYPE_F32:   return (size_t) ne0 * sizeof(float);
+        case GGML_TYPE_Q8_0:  return (ne0 % 32  == 0) ? (size_t) (ne0 / 32)  * 34  : 0;
+        case GGML_TYPE_Q5_K:  return (ne0 % 256 == 0) ? (size_t) (ne0 / 256) * 176 : 0;
+        case GGML_TYPE_Q6_K:  return (ne0 % 256 == 0) ? (size_t) (ne0 / 256) * 210 : 0;
+        case GGML_TYPE_MXFP8: return (ne0 % 128 == 0) ? (size_t) (ne0 / 128) * 132 : 0;
         default: return 0;
     }
 }
 
 static inline const char * ggml_type_name(enum ggml_type type) {
     switch (type) {
-        case GGML_TYPE_F32:  return "f32";
-        case GGML_TYPE_Q8_0: return "q8_0";
-        case GGML_TYPE_Q5_K: return "q5_K";
-        case GGML_TYPE_Q6_K: return "q6_K";
+        case GGML_TYPE_F32:   return "f32";
+        case GGML_TYPE_Q8_0:  return "q8_0";
+        case GGML_TYPE_Q5_K:  return "q5_K";
+        case GGML_TYPE_Q6_K:  return "q6_K";
+        case GGML_TYPE_MXFP8: return "mxfp8";
         default: return "unknown";
     }
 }
 #endif
+
+// OCP MXFP8 (Basalt GGML_TYPE_MXFP8 = 46): 128 values = 4 UE8M0 scales + 128 FP8 E4M3 codes (132 bytes).
+// Matches Basalt v0.10.0 include/basalt/ggml/ggml_common.h & src/kernels/cpu/ggml/ggml_quants.c bit-for-bit.
+#define ABLIT_TYPE_MXFP8 46
+static double g_e4m3_pos[127];
+
+static inline float ablit_ue8m0_to_fp32(uint8_t u) {
+    if (u == 0xFFu) return 0.0f;
+    const uint32_t bits = u == 0u ? 0x00400000u : ((uint32_t) u << 23);
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+static inline float ablit_e4m3_to_fp32(uint8_t b) {
+    const uint32_t sign = (uint32_t) (b >> 7);
+    const int e = (b >> 3) & 0xF;
+    const int m = b & 0x7;
+    if (e == 15 && m == 7) return 0.0f;
+    const float v = e == 0 ? ldexpf((float) m, -9) : ldexpf(1.0f + (float) m * 0.125f, e - 7);
+    return sign ? -v : v;
+}
+
+static void init_e4m3_table(void) {
+    for (int c = 0; c < 127; c++) {
+        g_e4m3_pos[c] = (double) ablit_e4m3_to_fp32((uint8_t) c);
+    }
+}
 
 static inline uint64_t splitmix64(uint64_t * state) {
     uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
@@ -174,6 +209,23 @@ static void dequant_row_q6_K(const uint8_t * src, float * dst, int64_t ne0) {
         }
     }
 }
+
+static void dequant_row_mxfp8(const uint8_t * src, float * dst, int64_t ne0) {
+    const int64_t nb = ne0 / 128;
+    for (int64_t i = 0; i < nb; i++) {
+        const uint8_t * blk = src + (size_t) i * 132;
+        const uint8_t * ds  = blk;
+        const uint8_t * qs  = blk + 4;
+        for (int s = 0; s < 4; s++) {
+            const float d = ablit_ue8m0_to_fp32(ds[s]);
+            const uint8_t * sub = qs + (size_t) s * 32;
+            float * y = dst + (size_t) i * 128 + (size_t) s * 32;
+            for (int j = 0; j < 32; j++) {
+                y[j] = ablit_e4m3_to_fp32(sub[j]) * d;
+            }
+        }
+    }
+}
 #endif
 
 // Fixed-scale stochastic requantization for one row of Q8_0 (34 bytes per 32 elements: fp16 d, int8 qs[32]).
@@ -268,6 +320,47 @@ static void requant_row_q6_K_stoch(const float * src, uint8_t * dst, int64_t ne0
     }
 }
 
+// Fixed-scale unbiased stochastic requantization for one row of MXFP8
+// (132 bytes per 128 elements: uint8 d[4] UE8M0 scales, uint8 qs[128] FP8 E4M3 codes).
+static void requant_row_mxfp8_stoch(const float * src, uint8_t * dst, int64_t ne0, uint64_t * rng) {
+    const int64_t nb = ne0 / 128;
+    for (int64_t i = 0; i < nb; i++) {
+        uint8_t * blk = dst + (size_t) i * 132;
+        const uint8_t * ds = blk;
+        uint8_t * qs = blk + 4;
+        for (int s = 0; s < 4; s++) {
+            const double d = (double) ablit_ue8m0_to_fp32(ds[s]);
+            if (d == 0.0) continue;
+            const double inv_d = 1.0 / d;
+            uint8_t * sub = qs + (size_t) s * 32;
+            const float * x = src + (size_t) i * 128 + (size_t) s * 32;
+            for (int j = 0; j < 32; j++) {
+                const double v = (double) x[j] * inv_d;
+                const uint8_t sign = v < 0.0 ? 0x80u : 0u;
+                const double av = fabs(v);
+                uint8_t code;
+                if (av <= 0.0) {
+                    code = 0u;
+                } else if (av >= 448.0) {
+                    code = (uint8_t) (126u | sign);
+                } else {
+                    int lo = 0, hi = 126;
+                    while (lo + 1 < hi) {
+                        const int mid = (lo + hi) >> 1;
+                        if (g_e4m3_pos[mid] <= av) lo = mid;
+                        else hi = mid;
+                    }
+                    const double span = g_e4m3_pos[lo + 1] - g_e4m3_pos[lo];
+                    const double frac = span > 0.0 ? (av - g_e4m3_pos[lo]) / span : 0.0;
+                    const int c = lo + (frac > 0.0 && rand_u01(rng) < frac ? 1 : 0);
+                    code = c == 0 ? 0u : (uint8_t) ((uint8_t) c | sign);
+                }
+                sub[j] = code;
+            }
+        }
+    }
+}
+
 static void dequant_matrix(enum ggml_type type, const uint8_t * raw, float * W, int64_t ne0, int64_t ne1, size_t row_bytes) {
     if (type == GGML_TYPE_F32) {
         memcpy(W, raw, (size_t) ne1 * row_bytes);
@@ -281,6 +374,7 @@ static void dequant_matrix(enum ggml_type type, const uint8_t * raw, float * W, 
         if (type == GGML_TYPE_Q8_0) dequant_row_q8_0(src, dst, ne0);
         else if (type == GGML_TYPE_Q5_K) dequant_row_q5_K(src, dst, ne0);
         else if (type == GGML_TYPE_Q6_K) dequant_row_q6_K(src, dst, ne0);
+        else if ((int) type == ABLIT_TYPE_MXFP8) dequant_row_mxfp8(src, dst, ne0);
         else { fprintf(stderr, "abliterate: unsupported standalone type %d\n", (int) type); exit(1); }
     }
 #else
@@ -336,6 +430,7 @@ static double project_qt_w(const double * q0, const double * q1, const float * W
 }
 
 int main(int argc, char ** argv) {
+    init_e4m3_table();
     if (argc != 3) {
         fprintf(stderr, "usage: %s Q_BIN PLAN_TXT\n", argv[0]);
         return 2;
@@ -386,6 +481,11 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "abliterate: malformed plan line: %s", line);
             return 1;
         }
+        if (ne0 <= 0 || ne1 <= 0 || off < 0 || nbytes <= 0) {
+            fprintf(stderr, "abliterate: invalid dimensions/offset for %s (ne0=%lld ne1=%lld off=%lld nbytes=%lld)\n",
+                    name, ne0, ne1, off, nbytes);
+            return 1;
+        }
         if (ne1 != dim) {
             fprintf(stderr, "abliterate: %s ne1=%lld != Q dim=%lld\n", name, ne1, (long long) dim);
             return 1;
@@ -396,9 +496,10 @@ int main(int argc, char ** argv) {
             return 1;
         }
         size_t row_bytes = ggml_row_size(type, ne0);
-        if ((size_t) ne1 * row_bytes != (size_t) nbytes) {
-            fprintf(stderr, "abliterate: %s size mismatch: ne1*row_bytes=%zu != nbytes=%lld\n",
-                    name, (size_t) ne1 * row_bytes, nbytes);
+        if (row_bytes == 0 || (size_t) ne1 > SIZE_MAX / row_bytes || (size_t) ne1 * row_bytes != (size_t) nbytes ||
+            (size_t) ne0 > (SIZE_MAX / sizeof(float)) / (size_t) ne1) {
+            fprintf(stderr, "abliterate: %s size mismatch: ne1=%lld row_bytes=%zu nbytes=%lld\n",
+                    name, ne1, row_bytes, nbytes);
             return 1;
         }
 
@@ -437,7 +538,7 @@ int main(int argc, char ** argv) {
         }
 
         const uint64_t tensor_seed = 0x243f6a8885a308d3ULL ^ ((uint64_t) (count + 1) * 0x9e3779b97f4a7c15ULL);
-        if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
+        if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K || (int) type == ABLIT_TYPE_MXFP8) {
             memcpy(raw_out, raw_in, (size_t) nbytes);
             #pragma omp parallel for schedule(static)
             for (int64_t r = 0; r < ne1; r++) {
@@ -448,6 +549,8 @@ int main(int argc, char ** argv) {
                     requant_row_q8_0_stoch(row_w, row_out, ne0, &rng);
                 } else if (type == GGML_TYPE_Q5_K) {
                     requant_row_q5_K_stoch(row_w, row_out, ne0, &rng);
+                } else if ((int) type == ABLIT_TYPE_MXFP8) {
+                    requant_row_mxfp8_stoch(row_w, row_out, ne0, &rng);
                 } else {
                     requant_row_q6_K_stoch(row_w, row_out, ne0, &rng);
                 }

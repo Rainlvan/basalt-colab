@@ -100,7 +100,7 @@ basalt-colab restart                      # apply cold engine changes cleanly
 
 ### High-Value Tuning Notes
 
-- **Quantization (`basalt.quant`):** `ud-iq1_m` *(default)* runs **DeepSeek-V4.1-Flash-1214** (`ram+ram`, 80s boot, parallel tool calling); `ud-iq2_xxs` (1017 2-bit), `1017-ud-iq1_m` (legacy 1017 1-bit), and `custom` (`--pack-url`) remain available and automatically match the right checkpoint abliteration edit.
+- **Quantization (`basalt.quant`):** `ud-iq1_m` *(default)* runs **DeepSeek-V4.1-Flash-1214** (`ram+ram`, 80s boot, parallel tool calling); high-precision 1214 STQ presets `stq-2.25` (`ram+hybrid`, ~4–4.5m boot, native `MXFP8` trunk), `stq-2.75` (`ssd+hybrid`, ~17–18m boot, G4 max quality), and `xylolabs-stq-2.7` (`ssd+hybrid`, ~15–16m boot, `Q8_0` trunk fallback) all support toggling stock vs. uncensored (`uncensor = false/true`); legacy `ud-iq2_xxs` (1017 2-bit), `1017-ud-iq1_m` (legacy 1017 1-bit), and `custom` (`--pack-url`) also remain available and automatically match the right checkpoint abliteration edit.
 - **Context (`basalt.max_context`):** Accepts `4096..1048576` (or `32K`..`1M`). With Basalt's shared FP8 KV pool, `262K` uses `0.24 GiB` and `1M` uses `0.97 GiB`.
 - **Reasoning effort (`basalt.effort`):** Accepts `low`, `high` (default), `max`, or `1..100` in `config.toml` (use `basalt-colab ask --no-think` or `--effort none` to disable reasoning per call).
 - **Abliteration (`basalt.uncensor_scale`):** `0.0` disables refusal removal, `1.0` is the default (`1214`: 80/80 tensors, `KL 0.052`; `1017`: 62/62 tensors, `KL 0.067`), `1.15–1.25` is stronger.

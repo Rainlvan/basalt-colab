@@ -91,12 +91,21 @@ from basalt_colab.term import (
 )
 from basalt_colab.usage import UsageLedger
 
+_QUANT_BOOT_ETA: dict[str, str] = {
+    "ud-iq1_m": "~1.5-2 min",
+    "1017-ud-iq1_m": "~1.5-2 min",
+    "ud-iq2_xxs": "~2-3 min",
+    "stq-2.25": "~4-4.5 min",
+    "xylolabs-stq-2.7": "~15-16 min",
+    "stq-2.75": "~17-18 min",
+}
+
 USAGE = f"""basalt-colab {__version__} — DeepSeek-V4.1-Flash on Google Colab G4 via Basalt v0.10.0
 
 usage: basalt-colab COMMAND [options]
-  up [opts]                            start G4 (~1.5-2 min), print endpoints & live status
+  up [opts]                            start G4 (~1.5-18 min by quant), print endpoints & live status
      -d, --detach, --no-watch          return immediately after G4 is ready (skip watch view)
-     --quant Q                         ud-iq1_m (default, 1214 100% RAM) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom
+     --quant Q                         ud-iq1_m (default, 1214 ~80s) | stq-2.25 (1214 ~4m) | stq-2.75 (1214 max) | xylolabs-stq-2.7 | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom
      --pack-url URL                    override .basalt URL (required for custom)
      --profile P                       exact (default, lossless) | solo (1 slot, 400M res) | balanced (opt-in lossy)
      --routing-mode M                  exact (default, lossless) | balanced (opt-in lossy: route-prior 0.1 + tail-skip 5)
@@ -472,7 +481,12 @@ def interactive_config_wizard(paths: Paths, cfg: Config) -> Config | None:
         return None
     print(f"{paint('Configuration', 'bold')}  {paint('Enter keeps the value in brackets', 'dim')}\n")
     new = cfg.clone()
-    new.basalt.quant = pick("Quant pack", "ud-iq1_m (1214) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom", cfg.basalt.quant, quant_value)
+    new.basalt.quant = pick(
+        "Quant pack",
+        "ud-iq1_m (1214 ~80s) | stq-2.25 (1214 ~4m) | stq-2.75 (1214 max) | xylolabs-stq-2.7 | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom",
+        cfg.basalt.quant,
+        quant_value,
+    )
     if new.basalt.quant == "custom":
         new.basalt.pack_url = pick(
             "Pack URL",
@@ -559,11 +573,13 @@ def cmd_up(
     if not held:
         held = ensure_detached_proxy(paths)
     endpoint_path = "/_control/restart" if restart else "/_control/up"
+    eta = _QUANT_BOOT_ETA.get(want_cfg.basalt.quant, "custom pack")
+    build_note = "from source" if want_cfg.basalt.ref else "prebuilt binary"
     header = (
         paint("Restarting Colab G4 GPU", "bold")
         if restart
         else paint("Starting a Colab G4 GPU", "bold")
-    ) + paint(" · ~1.5-2 minutes (prebuilt binary)", "dim")
+    ) + paint(f" · {eta} ({build_note})", "dim")
     conn, r = control_call(paths, want_cfg, held["port"], endpoint_path, ov.to_dict(), 120)
     kind, rest = follow(r, header)
     conn.close()
@@ -928,7 +944,7 @@ def cmd_ask(paths: Paths, cfg: Config, words: list[str], opts: dict[str, Any] | 
         line = raw.decode("utf-8", "replace").strip()
         wait = re.match(r": starting gpu vm \((\d+) s\)(?: - (.*))?", line)
         if wait:
-            live.show(mmss(float(wait.group(1))), wait.group(2) or "starting the GPU (~1.5-2 min)")
+            live.show(mmss(float(wait.group(1))), wait.group(2) or f"starting the GPU ({_QUANT_BOOT_ETA.get(cfg.basalt.quant, 'booting')})")
         if not line.startswith("data: {"):
             continue
         event = json.loads(line[6:])
@@ -1168,7 +1184,7 @@ def _ask_effort_type(raw: str) -> str:
 
 def _add_up_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("-d", "--detach", "--no-watch", dest="detach", action="store_true", help="return immediately after G4 is ready")
-    p.add_argument("--quant", help="ud-iq1_m (1214 default) | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom")
+    p.add_argument("--quant", help="ud-iq1_m (1214 default) | stq-2.25 | stq-2.75 | xylolabs-stq-2.7 | ud-iq2_xxs (1017) | 1017-ud-iq1_m | custom")
     p.add_argument("--pack-url", dest="pack_url", help="override .basalt URL (required for custom)")
     p.add_argument("--profile", help="exact (default) | solo (1 slot, lossless) | balanced (opt-in lossy)")
     p.add_argument("--routing-mode", dest="routing_mode", help="exact (default, lossless) | balanced (opt-in lossy)")
@@ -1197,7 +1213,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-V", "--version", action="version", version=f"basalt-colab {__version__}")
     sub = parser.add_subparsers(dest="cmd", metavar="COMMAND")
 
-    p_up = sub.add_parser("up", help="start G4 (~1.5-2 min), print endpoints & live status")
+    p_up = sub.add_parser("up", help="start G4 (~1.5-18 min by quant), print endpoints & live status")
     _add_up_flags(p_up)
 
     p_restart = sub.add_parser("restart", help="stop current G4, reload config.toml, and boot fresh")

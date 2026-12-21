@@ -2,7 +2,7 @@
 """Apply mrfakename abliteration-edit.npz in-place to a .basalt DeepSeek-V4.1-Flash pack.
 
 Uses the standalone compiled `abliterate` C binary (vm/abliterate.c -DABLITERATE_STANDALONE,
-zero llama.cpp / libggml-base dependency) to edit all non-zero Q8_0 / Q5_K / Q6_K target
+zero llama.cpp / libggml-base dependency) to edit all non-zero Q8_0 / Q5_K / Q6_K / MXFP8 target
 tensors (`blk.<L>.(attn_output_b|ffn_down_shexp).weight`, 80/80 on 1214 or 62/62 on 1017)
 inside the pack's `gguf` section (supports BASALTMF v2 and single-file v3).
 

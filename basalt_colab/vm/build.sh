@@ -166,7 +166,7 @@ if [ -s "$MISSING_REQ" ]; then
   fi
 fi
 
-if [ ! -x "$D/abliterate" ] && [ -f "$V/abliterate.c" ]; then
+if { [ ! -x "$D/abliterate" ] || [ "$V/abliterate.c" -nt "$D/abliterate" ]; } && [ -f "$V/abliterate.c" ]; then
   gcc -O3 -fopenmp -DABLITERATE_STANDALONE "$V/abliterate.c" -lm -o "$D/abliterate" \
     >> $R/build.txt 2>&1 || { st "standalone abliterate build FAILED"; exit 1; }
 fi
