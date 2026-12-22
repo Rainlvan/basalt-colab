@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Basalt Console · Preline UI
 // @namespace    https://github.com/Rainlvan/basalt-colab
-// @version      1.4.0
+// @version      1.4.1
 // @description  Preline UI 风格全中文控制面板，整页接管 basalt-colab /_console，支持场景一键切换、可视化配置表单、实时指标、CU 账单与日志过滤
 // @author       Rainlvan
 // @match        https://tencent.akagicv.com:2096/_console*
@@ -512,14 +512,18 @@
       content: ""; position: absolute; top: 1px; left: 1px;
       width: 16px; height: 16px; border-radius: var(--radius-pill);
       background: #ffffff; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.24);
-      transition: transform 180ms var(--ease-out);
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      input[type="checkbox"][switch]::before {
+        transition: transform 180ms var(--ease-out);
+      }
     }
     input[type="checkbox"][switch]:checked { background: var(--primary); }
     input[type="checkbox"][switch]:checked::before { transform: translateX(16px); }
     input[type="checkbox"][switch]:hover:not(:disabled):not(:checked) { background: var(--muted); }
     input[type="checkbox"][switch]:disabled { opacity: 0.45; cursor: not-allowed; }
     @media (prefers-reduced-motion: reduce) {
-      input[type="checkbox"][switch]::before { transition-duration: 0.01ms; }
+      input[type="checkbox"][switch] { transition-duration: 80ms; }
     }
 
     /* Auth View */
@@ -729,7 +733,12 @@
     .sc-radio-dot::after {
       content: ""; width: 6px; height: 6px; border-radius: 50%; background: #fff;
       transform: scale(0); opacity: 0;
-      transition: transform 200ms var(--ease-spring), opacity 140ms ease-out;
+      transition: opacity 120ms ease-out;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .sc-radio-dot::after {
+        transition: transform 200ms var(--ease-spring), opacity 140ms ease-out;
+      }
     }
     .sc-card.selected .sc-radio-dot {
       border-color: var(--primary); background: var(--primary);
@@ -768,6 +777,10 @@
     .field-span-2 { grid-column: span 2; }
 
     /* Accordion / Details (modern-web-guidance accordion) */
+    details.preline-acc,
+    #bootDetails {
+      interpolate-size: allow-keywords;
+    }
     details.preline-acc {
       border-top: 1px solid var(--border);
     }
@@ -784,12 +797,13 @@
       background: currentColor;
       mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat center / contain;
       rotate: -90deg;
-      transition: rotate 180ms ease-out;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      details.preline-acc > summary::before { transition: rotate 180ms ease-out; }
     }
     details.preline-acc[open] > summary::before { rotate: 0deg; }
     details.preline-acc::details-content,
     #bootDetails::details-content {
-      interpolate-size: allow-keywords;
       overflow: clip;
       contain: layout;
     }
@@ -800,7 +814,7 @@
     @media (prefers-reduced-motion: no-preference) {
       details.preline-acc::details-content,
       #bootDetails::details-content {
-        transition-property: block-size, content-visibility, display;
+        transition-property: block-size, content-visibility;
         transition-duration: 240ms;
         transition-timing-function: var(--ease-out);
         transition-behavior: allow-discrete;
@@ -825,7 +839,12 @@
       content: ""; position: absolute; inset: auto 8px 0 8px;
       border-bottom: 2px solid var(--primary); border-radius: 2px 2px 0 0;
       transform: scaleX(0); opacity: 0;
-      transition: transform 200ms var(--ease-out), opacity 160ms ease-out;
+      transition: opacity 120ms ease-out;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .tab-btn::after {
+        transition: transform 200ms var(--ease-out), opacity 160ms ease-out;
+      }
     }
     .tab-btn:hover { color: var(--text); }
     .tab-btn[aria-selected="true"] { color: var(--primary); }
@@ -1004,7 +1023,9 @@
     dialog.confirm-dlg[open]:where(:not([data-closing]))::backdrop {
       background-color: var(--backdrop-bg);
       backdrop-filter: blur(4px);
-      @starting-style {
+    }
+    @starting-style {
+      dialog.confirm-dlg[open]:where(:not([data-closing]))::backdrop {
         background-color: rgba(15, 23, 42, 0);
         backdrop-filter: blur(0px);
       }
@@ -1022,7 +1043,6 @@
       background: var(--danger-soft); color: var(--danger);
     }
     .dlg-icon.info { background: var(--primary-soft); color: var(--primary); }
-    .dlg-icon.warn { background: var(--warn-soft); color: var(--warn); }
     .dlg-content { flex: 1; min-width: 0; padding-right: 22px; }
     .dlg-content h3 { margin: 0 0 6px; font-size: 16px; font-weight: 600; color: var(--text); letter-spacing: -0.01em; }
     .dlg-content p { margin: 0; font-size: 14px; color: var(--muted); line-height: 1.55; }
@@ -1323,7 +1343,7 @@
             </div>
             <div class="topbar-right">
               <label class="switch-label" title="开启后当 G4 暂无空闲配额时自动排队重试">
-                <input id="topWaitGpu" type="checkbox" switch disabled>
+                <input id="topWaitGpu" type="checkbox" role="switch" switch disabled>
                 <span>等待 GPU</span>
               </label>
               <button type="button" id="btnStartG4" class="btn btn-primary btn-sm">${ICONS.play} 启动 G4</button>
@@ -1616,7 +1636,7 @@
                   </div>
                   <div class="field" style="justify-content:center;">
                     <label class="switch-label" style="margin-top:18px;">
-                      <input id="fStrictModel" type="checkbox" switch>
+                      <input id="fStrictModel" type="checkbox" role="switch" switch>
                       <span>严格校验 Model ID (strict_model)</span>
                     </label>
                   </div>
@@ -1655,7 +1675,7 @@
                 </div>
                 <div class="row">
                   <label id="wrapPublicOrigin" class="switch-label ${state.isRemoteOrigin ? "" : "hidden"}" title="自动把容器内部 127.0.0.1 替换为当前公网域名">
-                    <input id="chkPublicOrigin" type="checkbox" switch ${state.usePublicOrigin ? "checked" : ""}>
+                    <input id="chkPublicOrigin" type="checkbox" role="switch" switch ${state.usePublicOrigin ? "checked" : ""}>
                     <span>适配当前公网地址</span>
                   </label>
                   <button type="button" id="btnRefreshClients" class="btn btn-ghost btn-sm">${ICONS.refresh} 刷新</button>
@@ -1767,7 +1787,7 @@
                       <label class="seg-item"><input type="radio" name="logLevel" value="steps"><span>关键阶段</span></label>
                     </div>
                     <label class="switch-label">
-                      <input id="chkVmLogs" type="checkbox" switch>
+                      <input id="chkVmLogs" type="checkbox" role="switch" switch>
                       <span>包含 VM 日志</span>
                     </label>
                   </div>
@@ -1808,12 +1828,12 @@
     let _supportsDisplayTransition;
     function canTransitionDisplay() {
       if (_supportsDisplayTransition !== undefined) return _supportsDisplayTransition;
-      if (!window.CSS?.supports?.("transition-behavior", "allow-discrete") || !document.body) {
+      if (!window.CSS?.supports?.("transition-behavior", "allow-discrete") || !shadow) {
         return false;
       }
       const probe = document.createElement("div");
       probe.style.cssText = "transition: display 1s allow-discrete !important; display: block;";
-      document.body.appendChild(probe);
+      shadow.appendChild(probe);
       getComputedStyle(probe).display;
       probe.style.display = "none";
       _supportsDisplayTransition = getComputedStyle(probe).display === "block";
@@ -1825,10 +1845,12 @@
       return Boolean(window.CSS?.supports?.("overlay", "auto") && canTransitionDisplay());
     }
 
+    let closeSeq = 0;
     async function closeTopLayer(dlg) {
       if (!dlg.open) return;
       if (!supportsTopLayerExit()) {
-        dlg.setAttribute("data-closing", "");
+        const closeId = String(++closeSeq);
+        dlg.dataset.closing = closeId;
         const anims = typeof dlg.getAnimations === "function" ? dlg.getAnimations({ subtree: true }) : [];
         if (anims.length > 0) {
           await Promise.race([
@@ -1836,8 +1858,8 @@
             new Promise((r) => setTimeout(r, 400)),
           ]);
         }
-        if (!dlg.hasAttribute("data-closing")) return;
-        dlg.removeAttribute("data-closing");
+        if (dlg.dataset.closing !== closeId) return;
+        delete dlg.dataset.closing;
       }
       if (dlg.open) dlg.close();
     }
@@ -1886,12 +1908,17 @@
       if (duration > 0) {
         let remaining = duration;
         let startedAt = performance.now();
-        const schedule = () => {
+        const isFocused = (e) => (e && e.type === "focusout" ? Boolean(e.relatedTarget && item.contains(e.relatedTarget)) : item.matches(":focus-within"));
+        const isHovered = (e) => (e && e.type === "pointerleave" ? false : item.matches(":hover"));
+        const schedule = (delayMs = remaining) => {
+          if (item.hasAttribute("data-closing")) return;
+          if (item._timer) clearTimeout(item._timer);
           startedAt = performance.now();
           item._timer = setTimeout(() => {
+            item._timer = null;
             if (!item.matches(":hover, :focus-within")) dismissItem(item);
-            else schedule();
-          }, Math.max(200, remaining));
+            else schedule(1000);
+          }, Math.max(200, delayMs));
         };
         const pause = () => {
           if (item._timer) {
@@ -1900,8 +1927,8 @@
             remaining = Math.max(200, remaining - (performance.now() - startedAt));
           }
         };
-        const resume = () => {
-          if (!item.hasAttribute("data-closing") && !item._timer && !item.matches(":hover, :focus-within")) {
+        const resume = (e) => {
+          if (!item.hasAttribute("data-closing") && !item._timer && !isHovered(e) && !isFocused(e)) {
             schedule();
           }
         };
@@ -1909,21 +1936,22 @@
         item.addEventListener("pointerleave", resume);
         item.addEventListener("focusin", pause);
         item.addEventListener("focusout", resume);
-        schedule();
+        if (!item.matches(":hover")) schedule();
       }
     }
 
     /* ----- Confirm Dialog (light-dismiss + animated top-layer close) ----- */
-    let activeConfirmResolver = null;
+    let activeConfirmCancel = null;
+    let confirmSeq = 0;
     function askConfirm(title, desc, okText = "确认继续", danger = true) {
       const dlg = $("confirmDlg");
-      if (activeConfirmResolver) {
-        const prev = activeConfirmResolver;
-        activeConfirmResolver = null;
-        prev(false);
+      const myToken = ++confirmSeq;
+      if (activeConfirmCancel) {
+        const prev = activeConfirmCancel;
+        activeConfirmCancel = null;
+        prev();
       }
       return new Promise((resolve) => {
-        activeConfirmResolver = resolve;
         $("dlgTitle").textContent = title;
         $("dlgDesc").textContent = desc;
         const iconEl = $("dlgIcon");
@@ -1943,27 +1971,45 @@
           dlg.oncancel = null;
           dlg.onclose = null;
           dlg.onclick = null;
-          if (activeConfirmResolver === resolve) activeConfirmResolver = null;
+          dlg.onpointerdown = null;
+          if (activeConfirmCancel === cancelSelf) activeConfirmCancel = null;
           if (!skipClose && dlg.open) closeTopLayer(dlg);
           resolve(val);
         };
+        const cancelSelf = () => finish(false, { skipClose: true });
+        activeConfirmCancel = cancelSelf;
+
+        // Reset handlers and open cleanly BEFORE attaching new onclose to avoid stale async close events
+        dlg.oncancel = null;
+        dlg.onclose = null;
+        dlg.onclick = null;
+        dlg.onpointerdown = null;
+        delete dlg.dataset.closing;
+        if (dlg.open) dlg.close();
+        dlg.showModal();
 
         okBtn.onclick = () => finish(true);
         $("dlgCancel").onclick = () => finish(false);
         $("dlgClose").onclick = () => finish(false);
         dlg.oncancel = (e) => { e.preventDefault(); finish(false); };
-        dlg.onclose = () => finish(false, { skipClose: true });
+        dlg.onclose = () => {
+          if (dlg.open || confirmSeq !== myToken) return;
+          finish(false, { skipClose: true });
+        };
         if (!("closedBy" in HTMLDialogElement.prototype)) {
-          dlg.onclick = (e) => {
-            if (e.target !== dlg) return;
+          const isOutside = (e) => {
+            if (e.target !== dlg) return false;
             const r = dlg.getBoundingClientRect();
-            const inside = r.top <= e.clientY && e.clientY <= r.bottom && r.left <= e.clientX && e.clientX <= r.right;
-            if (!inside) finish(false);
+            return !(r.top <= e.clientY && e.clientY <= r.bottom && r.left <= e.clientX && e.clientX <= r.right);
+          };
+          let pointerDownOutside = false;
+          dlg.onpointerdown = (e) => { pointerDownOutside = isOutside(e); };
+          dlg.onclick = (e) => {
+            const wasOutside = pointerDownOutside;
+            pointerDownOutside = false;
+            if (wasOutside && isOutside(e)) finish(false);
           };
         }
-        dlg.removeAttribute("data-closing");
-        if (dlg.open) dlg.close();
-        dlg.showModal();
       });
     }
 
@@ -2079,9 +2125,20 @@
       state.savedConfig = null;
       state.draftConfig = null;
       state.clientsData = null;
+      clientsReqSeq += 1;
       state.keyRevealed = false;
       state.busyAction = false;
+      for (const fid of state.invalidFields) {
+        $(fid)?.removeAttribute("aria-invalid");
+      }
       state.invalidFields.clear();
+      if (activeConfirmCancel) {
+        const prev = activeConfirmCancel;
+        activeConfirmCancel = null;
+        prev();
+      }
+      const openDlg = $("confirmDlg");
+      if (openDlg?.open) openDlg.close();
       $("topWaitGpu").disabled = true;
       if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
       showAuth(msg || "");
@@ -2334,11 +2391,10 @@
     function renderScenarioCards() {
       const q = state.draftConfig?.basalt?.quant || "ud-iq1_m";
       const grid = $("scenarioGrid");
-      grid.innerHTML = PRIMARY_SCENARIOS.map((sc) => {
-        const sel = q === sc.quant;
-        return `
-          <label class="sc-card ${sel ? "selected" : ""}">
-            <input type="radio" name="primaryScenario" value="${esc(sc.quant)}" ${sel ? "checked" : ""}>
+      if (grid.children.length === 0) {
+        grid.innerHTML = PRIMARY_SCENARIOS.map((sc) => `
+          <label class="sc-card" data-quant="${esc(sc.quant)}">
+            <input type="radio" name="primaryScenario" value="${esc(sc.quant)}">
             <div class="sc-top">
               <div class="sc-title-row">
                 <span class="sc-title">${esc(sc.title)}</span>
@@ -2354,16 +2410,22 @@
               <span>${esc(sc.metric)}</span>
             </div>
           </label>
-        `;
-      }).join("");
+        `).join("");
 
-      grid.querySelectorAll('input[name="primaryScenario"]').forEach((radio) => {
-        radio.addEventListener("change", () => {
-          if (!state.draftConfig) return;
-          state.draftConfig.basalt.quant = radio.value;
-          state.draftConfig.basalt.pack_url = "";
-          syncFormFromDraft();
+        grid.querySelectorAll('input[name="primaryScenario"]').forEach((radio) => {
+          radio.addEventListener("change", () => {
+            if (!state.draftConfig) return;
+            state.draftConfig.basalt.quant = radio.value;
+            state.draftConfig.basalt.pack_url = "";
+            syncFormFromDraft();
+          });
         });
+      }
+      grid.querySelectorAll(".sc-card").forEach((card) => {
+        const sel = card.dataset.quant === q;
+        card.classList.toggle("selected", sel);
+        const radio = card.querySelector('input[name="primaryScenario"]');
+        if (radio) radio.checked = sel;
       });
     }
 
@@ -2570,7 +2632,7 @@
       if (state.busyAction) return;
       const hotSet = new Set(state.configMeta.hot_fields || DEFAULT_CONFIG_META.hot_fields);
       const { hot, cold } = computeConfigDiff(state.savedConfig, state.draftConfig, hotSet);
-      if (hot.length > 0 || cold.length > 0) {
+      if (hot.length > 0 || cold.length > 0 || state.invalidFields.size > 0) {
         const ok = await askConfirm(
           "覆盖未保存的表单改动？",
           "上方可视化表单存在尚未保存的改动，直接保存原始 TOML 将覆盖这些改动。",
@@ -2614,6 +2676,12 @@
       openai: "chat-completions",
     };
 
+    function maskApiKey(k) {
+      if (!k) return "—";
+      if (k.length <= 16) return "•".repeat(Math.max(8, k.length));
+      return `${k.slice(0, 10)}••••••••••••`;
+    }
+
     function buildQuickFill(clientId = "dsh") {
       const ep = state.clientsData?.endpoint || {};
       const cid = clientId || "dsh";
@@ -2623,7 +2691,7 @@
       const origin = state.usePublicOrigin ? location.origin : internalOrigin;
       const baseUrl = origin ? (isClaude ? origin : `${origin}/v1`) : "—";
       const apiKey = state.apiKey || ep.api_key || "";
-      const maskedKey = apiKey ? `${apiKey.slice(0, 10)}••••••••••••` : "—";
+      const maskedKey = maskApiKey(apiKey);
       const model = ep.model || state.status?.model || "—";
       const maxCtx = Number(ep.max_context || state.status?.max_context) || 0;
       const maxOut = maxCtx > 0 ? Math.min(131072, Math.floor(maxCtx / 2)) : 0;
@@ -2643,67 +2711,90 @@
       const qf = buildQuickFill(clientId);
       const keyDisplay = state.keyRevealed ? (qf.apiKey || "—") : qf.maskedKey;
       const toggleLabel = state.keyRevealed ? "隐藏" : "显示";
-      const baseIdAttr = withLegacyIds ? ' id="epBaseUrl"' : "";
-      const modelIdAttr = withLegacyIds ? ' id="epModel"' : "";
-      const keyIdAttr = withLegacyIds ? ' id="epKeyMask"' : "";
-      const toggleIdAttr = withLegacyIds ? ' id="btnToggleKey"' : "";
-      const copyKeyIdAttr = withLegacyIds ? ' id="btnCopyKey"' : "";
 
       el.dataset.clientId = clientId;
-      el.innerHTML = `
-        <div class="qf-row">
-          <dt class="qf-k">API 类型</dt>
-          <dd class="qf-dd">
-            <span class="qf-v">${esc(qf.apiType)}</span>
-            <div class="qf-actions">
-              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="apiType" aria-label="复制 API 类型">复制</button>
-            </div>
-          </dd>
-        </div>
-        <div class="qf-row">
-          <dt class="qf-k">Base URL</dt>
-          <dd class="qf-dd">
-            <span${baseIdAttr} class="qf-v is-url">${esc(qf.baseUrl)}</span>
-            <div class="qf-actions">
-              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="baseUrl" aria-label="复制 Base URL">复制</button>
-            </div>
-          </dd>
-        </div>
-        <div class="qf-row">
-          <dt class="qf-k">API Key</dt>
-          <dd class="qf-dd">
-            <span${keyIdAttr} class="qf-v" data-qf-key-display>${esc(keyDisplay)}</span>
-            <div class="qf-actions">
-              <button type="button"${toggleIdAttr} class="btn btn-ghost btn-sm" data-qf-toggle-key aria-label="${toggleLabel} API Key">${toggleLabel}</button>
-              <button type="button"${copyKeyIdAttr} class="btn btn-ghost btn-sm" data-qf-copy="apiKey" aria-label="复制 API Key">复制</button>
-            </div>
-          </dd>
-        </div>
-        <div class="qf-row">
-          <dt class="qf-k">模型 ID</dt>
-          <dd class="qf-dd">
-            <span${modelIdAttr} class="qf-v">${esc(qf.model)}</span>
-            <div class="qf-actions">
-              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="model" aria-label="复制模型 ID">复制</button>
-            </div>
-          </dd>
-        </div>
-        <div class="qf-row">
-          <dt class="qf-k">上下文窗口 / 最大输出</dt>
-          <dd class="qf-dd">
-            <span class="qf-v tabular">${esc(qf.ctxOutText)}</span>
-            <div class="qf-actions">
-              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="maxCtx" aria-label="复制上下文窗口"${qf.maxCtx ? "" : " disabled"}>复制上下文</button>
-              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="maxOut" aria-label="复制最大输出"${qf.maxOut ? "" : " disabled"}>复制输出</button>
-            </div>
-          </dd>
-        </div>
-      `;
+      if (!el.dataset.qfReady) {
+        const baseIdAttr = withLegacyIds ? ' id="epBaseUrl"' : "";
+        const modelIdAttr = withLegacyIds ? ' id="epModel"' : "";
+        const keyIdAttr = withLegacyIds ? ' id="epKeyMask"' : "";
+        const toggleIdAttr = withLegacyIds ? ' id="btnToggleKey"' : "";
+        const copyKeyIdAttr = withLegacyIds ? ' id="btnCopyKey"' : "";
+        el.innerHTML = `
+          <div class="qf-row">
+            <dt class="qf-k">API 类型</dt>
+            <dd class="qf-dd">
+              <span class="qf-v" data-qf-val="apiType"></span>
+              <div class="qf-actions">
+                <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="apiType" aria-label="复制 API 类型">复制</button>
+              </div>
+            </dd>
+          </div>
+          <div class="qf-row">
+            <dt class="qf-k">Base URL</dt>
+            <dd class="qf-dd">
+              <span${baseIdAttr} class="qf-v is-url" data-qf-val="baseUrl"></span>
+              <div class="qf-actions">
+                <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="baseUrl" aria-label="复制 Base URL">复制</button>
+              </div>
+            </dd>
+          </div>
+          <div class="qf-row">
+            <dt class="qf-k">API Key</dt>
+            <dd class="qf-dd">
+              <span${keyIdAttr} class="qf-v" data-qf-key-display data-qf-val="apiKey"></span>
+              <div class="qf-actions">
+                <button type="button"${toggleIdAttr} class="btn btn-ghost btn-sm" data-qf-toggle-key></button>
+                <button type="button"${copyKeyIdAttr} class="btn btn-ghost btn-sm" data-qf-copy="apiKey" aria-label="复制 API Key">复制</button>
+              </div>
+            </dd>
+          </div>
+          <div class="qf-row">
+            <dt class="qf-k">模型 ID</dt>
+            <dd class="qf-dd">
+              <span${modelIdAttr} class="qf-v" data-qf-val="model"></span>
+              <div class="qf-actions">
+                <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="model" aria-label="复制模型 ID">复制</button>
+              </div>
+            </dd>
+          </div>
+          <div class="qf-row">
+            <dt class="qf-k">上下文窗口 / 最大输出</dt>
+            <dd class="qf-dd">
+              <span class="qf-v tabular" data-qf-val="ctxOut"></span>
+              <div class="qf-actions">
+                <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="maxCtx" aria-label="复制上下文窗口">复制上下文</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="maxOut" aria-label="复制最大输出">复制输出</button>
+              </div>
+            </dd>
+          </div>
+        `;
+        el.dataset.qfReady = "1";
+      }
+
+      const setVal = (key, val) => {
+        const node = el.querySelector(`[data-qf-val="${key}"]`);
+        if (node && node.textContent !== val) node.textContent = val;
+      };
+      setVal("apiType", qf.apiType);
+      setVal("baseUrl", qf.baseUrl);
+      setVal("apiKey", keyDisplay);
+      setVal("model", qf.model);
+      setVal("ctxOut", qf.ctxOutText);
+
+      const toggleBtn = el.querySelector("[data-qf-toggle-key]");
+      if (toggleBtn) {
+        toggleBtn.textContent = toggleLabel;
+        toggleBtn.setAttribute("aria-label", `${toggleLabel} API Key`);
+      }
+      const btnCtx = el.querySelector('[data-qf-copy="maxCtx"]');
+      const btnOut = el.querySelector('[data-qf-copy="maxOut"]');
+      if (btnCtx) btnCtx.disabled = !qf.maxCtx;
+      if (btnOut) btnOut.disabled = !qf.maxOut;
     }
 
     function renderKeyMask() {
       const k = state.apiKey || state.clientsData?.endpoint?.api_key || "";
-      const text = state.keyRevealed ? (k || "—") : (k ? `${k.slice(0, 10)}••••••••••••` : "—");
+      const text = state.keyRevealed ? (k || "—") : maskApiKey(k);
       const label = state.keyRevealed ? "隐藏" : "显示";
       shadow.querySelectorAll("[data-qf-key-display]").forEach((el) => { el.textContent = text; });
       shadow.querySelectorAll("[data-qf-toggle-key]").forEach((btn) => {
@@ -2759,31 +2850,39 @@
       renderQuickFillList($("clQuickFill"), active.id, { withLegacyIds: true });
 
       const tablist = $("clientTablist");
-      tablist.innerHTML = list.map((c) => {
-        const sel = c.id === state.activeClientId;
-        return `<button type="button" id="tab-${esc(c.id)}" class="tab-btn" role="tab" aria-selected="${sel}" aria-controls="clientPanel" tabindex="${sel ? "0" : "-1"}" data-cid="${esc(c.id)}">${esc(c.label)}</button>`;
-      }).join("");
-      const tabs = [...tablist.querySelectorAll(".tab-btn")];
-      tabs.forEach((btn, idx) => {
-        btn.addEventListener("click", () => {
-          if (state.activeClientId === btn.dataset.cid) return;
-          state.activeClientId = btn.dataset.cid;
-          renderClientView(false);
-          triggerEnterAnim($("clientPanel"), "panel-fade");
-        });
-        btn.addEventListener("keydown", (e) => {
-          let nextIdx = -1;
-          if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
-          else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
-          else if (e.key === "Home") nextIdx = 0;
-          else if (e.key === "End") nextIdx = tabs.length - 1;
-          if (nextIdx >= 0) {
-            e.preventDefault();
-            state.activeClientId = tabs[nextIdx].dataset.cid;
-            renderClientView(true);
+      const listSig = list.map((c) => `${c.id}\0${c.label}`).join("\n");
+      if (tablist.dataset.sig !== listSig) {
+        tablist.dataset.sig = listSig;
+        tablist.innerHTML = list.map((c) => (
+          `<button type="button" id="tab-${esc(c.id)}" class="tab-btn" role="tab" aria-selected="false" aria-controls="clientPanel" tabindex="-1" data-cid="${esc(c.id)}">${esc(c.label)}</button>`
+        )).join("");
+        const tabs = [...tablist.querySelectorAll(".tab-btn")];
+        tabs.forEach((btn, idx) => {
+          btn.addEventListener("click", () => {
+            if (state.activeClientId === btn.dataset.cid) return;
+            state.activeClientId = btn.dataset.cid;
+            renderClientView(false);
             triggerEnterAnim($("clientPanel"), "panel-fade");
-          }
+          });
+          btn.addEventListener("keydown", (e) => {
+            let nextIdx = -1;
+            if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+            else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+            else if (e.key === "Home") nextIdx = 0;
+            else if (e.key === "End") nextIdx = tabs.length - 1;
+            if (nextIdx >= 0) {
+              e.preventDefault();
+              state.activeClientId = tabs[nextIdx].dataset.cid;
+              renderClientView(true);
+              triggerEnterAnim($("clientPanel"), "panel-fade");
+            }
+          });
         });
+      }
+      tablist.querySelectorAll(".tab-btn").forEach((btn) => {
+        const sel = btn.dataset.cid === state.activeClientId;
+        btn.setAttribute("aria-selected", String(sel));
+        btn.tabIndex = sel ? 0 : -1;
       });
       if (focusSelected) {
         const cur = tablist.querySelector('[aria-selected="true"]');
@@ -2798,14 +2897,18 @@
       $("clNotes").textContent = active.notes || "";
     }
 
+    let clientsReqSeq = 0;
     async function loadClients({ showError = false } = {}) {
+      const reqId = ++clientsReqSeq;
       try {
         const r = await api("/_control/clients");
         const parsed = await readJsonSafe(r);
+        if (reqId !== clientsReqSeq) return;
         if (!parsed.ok || !parsed.data) throw new Error(parsed.data?.error?.message || `HTTP ${parsed.status}`);
         state.clientsData = parsed.data;
         renderClientView();
       } catch (e) {
+        if (reqId !== clientsReqSeq) return;
         if (showError && e.message !== "unauthorized") toast("刷新客户端配置失败：" + e.message, "err", 4000);
       }
     }
@@ -2908,7 +3011,7 @@
     $("btnLogout").addEventListener("click", async () => {
       const hotSet = new Set(state.configMeta.hot_fields || DEFAULT_CONFIG_META.hot_fields);
       const { hot, cold } = computeConfigDiff(state.savedConfig, state.draftConfig, hotSet);
-      if (hot.length > 0 || cold.length > 0) {
+      if (hot.length > 0 || cold.length > 0 || state.invalidFields.size > 0) {
         const ok = await askConfirm(
           "退出登录？",
           "当前页面有尚未保存的配置改动，退出登录后这些未保存的修改将会丢失。",
