@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Basalt Console · Preline UI
 // @namespace    https://github.com/Rainlvan/basalt-colab
-// @version      1.2.0
+// @version      1.3.0
 // @description  Preline UI 风格全中文控制面板，整页接管 basalt-colab /_console，支持场景一键切换、可视化配置表单、实时指标、CU 账单与日志过滤
 // @author       Rainlvan
 // @match        https://tencent.akagicv.com:2096/_console*
@@ -401,7 +401,7 @@
     }
     .btn:hover:not(:disabled) { background: var(--surface-hover); }
     .btn:disabled { opacity: 0.48; cursor: not-allowed; box-shadow: none; }
-    .btn-sm { padding: 5px 10px; font-size: 13px; }
+    .btn-sm { padding: 5px 10px; font-size: 13px; min-height: 28px; }
     .btn-icon { padding: 7px; width: 34px; height: 34px; }
     .btn-primary {
       background: var(--primary); border-color: var(--primary); color: #ffffff;
@@ -731,18 +731,48 @@
       border-bottom: 2px solid var(--primary);
     }
 
-    /* Key-Value Strip (Clients) */
-    .kv-grid {
-      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
-      padding: 16px 20px; border-bottom: 1px solid var(--border); background: var(--surface-hover);
+    /* Page Vertical Stack */
+    .page-stack { display: flex; flex-direction: column; gap: 18px; }
+
+    /* Quick-Fill Key-Value Panel (Overview & Clients) */
+    .qf-strip {
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-hover);
     }
-    .kv-box { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-    .kv-k { font-size: 13px; color: var(--muted); }
-    .kv-v { display: flex; align-items: center; gap: 6px; min-width: 0; }
-    .kv-val {
+    .qf-head {
+      padding: 12px 20px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .qf-head-title {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 13px; font-weight: 600; color: var(--text-2);
+    }
+    .qf-badge {
+      display: inline-flex; align-items: center;
+      padding: 2px 8px; border-radius: var(--radius-pill);
+      background: var(--primary-soft); color: var(--primary);
+      font-size: 12px; font-weight: 500;
+    }
+    .qf-list { display: flex; flex-direction: column; margin: 0; }
+    .qf-row {
+      display: grid; grid-template-columns: 168px minmax(0, 1fr);
+      align-items: center; gap: 12px;
+      padding: 10px 20px; border-bottom: 1px solid var(--border);
+      transition: background-color 140ms ease-out;
+    }
+    .qf-row:last-child { border-bottom: 0; }
+    .qf-row:hover { background: var(--surface-2); }
+    .qf-k { font-size: 13px; font-weight: 500; color: var(--muted); }
+    .qf-dd {
+      margin: 0; display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; min-width: 0;
+    }
+    .qf-v {
       font-family: var(--font-mono); font-size: 13px; color: var(--text);
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      min-width: 0; word-break: break-all; line-height: 1.45;
     }
+    .qf-v.is-url { color: var(--primary); }
+    .qf-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 
     /* Code Pre */
     pre.code-box {
@@ -882,7 +912,6 @@
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .control-strip { grid-template-columns: 1fr; }
       .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .kv-grid { grid-template-columns: 1fr; }
     }
     @media (max-width: 860px) {
       .topbar-inner { padding: 10px 14px; min-height: 56px; flex-wrap: wrap; gap: 8px; }
@@ -908,6 +937,12 @@
       .cu-bars { gap: 4px; }
       .cu-date { font-size: 11px; }
       .toolbar-bar { padding: 10px 14px; }
+      .qf-head { padding: 10px 14px; }
+      .qf-row {
+        grid-template-columns: 1fr;
+        gap: 4px; padding: 10px 14px;
+      }
+      .qf-dd { gap: 8px; }
       .toast-region { left: 12px; right: 12px; bottom: 12px; width: auto; max-width: none; }
     }
 
@@ -952,6 +987,7 @@
       page: "overview", // overview | config | clients | usage
       status: null,
       lastBaseState: null,
+      lastEndpointSig: null,
       configMeta: clone(DEFAULT_CONFIG_META),
       savedConfig: null,
       draftConfig: null,
@@ -1129,67 +1165,83 @@
             </section>
 
             <!-- PAGE 1: Overview & Scenario Switcher -->
-            <section id="page-overview" class="card">
-              <div class="card-head">
-                <div>
-                  <h2>按场景切换模型与策略</h2>
-                  <p>选择适合当前任务的量化预设与内容策略；修改后可仅保存，或一键保存并重启 G4 生效。</p>
+            <div id="page-overview" class="page-stack">
+              <section class="card">
+                <div class="card-head">
+                  <div>
+                    <h2>按场景切换模型与策略</h2>
+                    <p>选择适合当前任务的量化预设与内容策略；修改后可仅保存，或一键保存并重启 G4 生效。</p>
+                  </div>
+                  <button type="button" id="btnReloadOverview" class="btn btn-ghost btn-sm">${ICONS.refresh} 重新读取配置</button>
                 </div>
-                <button type="button" id="btnReloadOverview" class="btn btn-ghost btn-sm">${ICONS.refresh} 重新读取配置</button>
-              </div>
-              <div class="card-body">
-                <div id="scenarioGrid" class="scenario-grid" role="radiogroup" aria-label="DeepSeek-V4.1-Flash-1214 主力场景预设"></div>
+                <div class="card-body">
+                  <div id="scenarioGrid" class="scenario-grid" role="radiogroup" aria-label="DeepSeek-V4.1-Flash-1214 主力场景预设"></div>
 
-                <div class="control-strip">
-                  <div class="ctrl-block">
-                    <div class="ctrl-label">
-                      <span>内容策略（Abliteration）</span>
-                      <span id="ovScaleLabel" class="mono tabular" style="color:var(--primary);">×1.0</span>
+                  <div class="control-strip">
+                    <div class="ctrl-block">
+                      <div class="ctrl-label">
+                        <span>内容策略（Abliteration）</span>
+                        <span id="ovScaleLabel" class="mono tabular" style="color:var(--primary);">×1.0</span>
+                      </div>
+                      <div class="seg" role="radiogroup" aria-label="内容策略">
+                        <label class="seg-item"><input type="radio" name="ovUncensor" value="true"><span>无审查</span></label>
+                        <label class="seg-item"><input type="radio" name="ovUncensor" value="false"><span>原版 (Stock)</span></label>
+                      </div>
+                      <div id="ovScaleWrap" class="row" style="gap:10px;margin-top:2px;">
+                        <span class="ctrl-hint" style="flex-shrink:0;">强度</span>
+                        <input id="ovScaleRange" type="range" min="0.5" max="1.5" step="0.05" value="1.0" aria-label="Uncensor Scale">
+                      </div>
                     </div>
-                    <div class="seg" role="radiogroup" aria-label="内容策略">
-                      <label class="seg-item"><input type="radio" name="ovUncensor" value="true"><span>无审查</span></label>
-                      <label class="seg-item"><input type="radio" name="ovUncensor" value="false"><span>原版 (Stock)</span></label>
+
+                    <div class="ctrl-block">
+                      <div class="ctrl-label">
+                        <span>Reasoning Effort</span>
+                        <span class="ctrl-hint">热更新即时生效</span>
+                      </div>
+                      <div class="seg" role="radiogroup" aria-label="Reasoning Effort">
+                        <label class="seg-item"><input type="radio" name="ovEffort" value="low"><span>low</span></label>
+                        <label class="seg-item"><input type="radio" name="ovEffort" value="high"><span>high</span></label>
+                        <label class="seg-item"><input type="radio" name="ovEffort" value="max"><span>max</span></label>
+                      </div>
+                      <span id="ovEffortHint" class="ctrl-hint">控制思考深度，保存后无需重启 G4。</span>
                     </div>
-                    <div id="ovScaleWrap" class="row" style="gap:10px;margin-top:2px;">
-                      <span class="ctrl-hint" style="flex-shrink:0;">强度</span>
-                      <input id="ovScaleRange" type="range" min="0.5" max="1.5" step="0.05" value="1.0" aria-label="Uncensor Scale">
+
+                    <div class="ctrl-block">
+                      <div class="ctrl-label"><span>历史版本 / 自定义 Pack</span></div>
+                      <select id="ovExtraQuant" class="select input-sm" aria-label="切换其他或自定义量化包">
+                        <option value="" disabled>选择 1017 旧版或 Custom</option>
+                        ${EXTRA_QUANTS.map((q) => `<option value="${esc(q.quant)}">${esc(q.label)}</option>`).join("")}
+                      </select>
+                      <div id="ovCustomUrlWrap" class="hidden" style="margin-top:4px;">
+                        <input id="ovCustomUrl" class="input input-sm mono" type="url" aria-label="自定义 .basalt Pack URL" placeholder="https://huggingface.co/.../model.basalt">
+                      </div>
                     </div>
                   </div>
-
-                  <div class="ctrl-block">
-                    <div class="ctrl-label">
-                      <span>Reasoning Effort</span>
-                      <span class="ctrl-hint">热更新即时生效</span>
-                    </div>
-                    <div class="seg" role="radiogroup" aria-label="Reasoning Effort">
-                      <label class="seg-item"><input type="radio" name="ovEffort" value="low"><span>low</span></label>
-                      <label class="seg-item"><input type="radio" name="ovEffort" value="high"><span>high</span></label>
-                      <label class="seg-item"><input type="radio" name="ovEffort" value="max"><span>max</span></label>
-                    </div>
-                    <span id="ovEffortHint" class="ctrl-hint">控制思考深度，保存后无需重启 G4。</span>
-                  </div>
-
-                  <div class="ctrl-block">
-                    <div class="ctrl-label"><span>历史版本 / 自定义 Pack</span></div>
-                    <select id="ovExtraQuant" class="select input-sm" aria-label="切换其他或自定义量化包">
-                      <option value="" disabled>选择 1017 旧版或 Custom</option>
-                      ${EXTRA_QUANTS.map((q) => `<option value="${esc(q.quant)}">${esc(q.label)}</option>`).join("")}
-                    </select>
-                    <div id="ovCustomUrlWrap" class="hidden" style="margin-top:4px;">
-                      <input id="ovCustomUrl" class="input input-sm mono" type="url" aria-label="自定义 .basalt Pack URL" placeholder="https://huggingface.co/.../model.basalt">
-                    </div>
+                </div>
+                <div class="card-foot">
+                  <span id="ovDirtyStatus" class="clean-note">当前配置已与服务器同步</span>
+                  <div class="row">
+                    <button type="button" id="btnOvDiscard" class="btn btn-ghost btn-sm hidden">还原改动</button>
+                    <button type="button" id="btnOvSave" class="btn btn-primary btn-sm" disabled>保存配置</button>
+                    <button type="button" id="btnOvSaveApply" class="btn btn-soft-primary btn-sm">保存并启动 G4</button>
                   </div>
                 </div>
-              </div>
-              <div class="card-foot">
-                <span id="ovDirtyStatus" class="clean-note">当前配置已与服务器同步</span>
-                <div class="row">
-                  <button type="button" id="btnOvDiscard" class="btn btn-ghost btn-sm hidden">还原改动</button>
-                  <button type="button" id="btnOvSave" class="btn btn-primary btn-sm" disabled>保存配置</button>
-                  <button type="button" id="btnOvSaveApply" class="btn btn-soft-primary btn-sm">保存并启动 G4</button>
+              </section>
+
+              <section class="card" aria-label="DSH 与 Agent 快捷接入参数">
+                <div class="card-head">
+                  <div>
+                    <h2>DSH / Agent 快捷接入参数</h2>
+                    <p>可直接按项填入 DSH 或第三方 Agent，或点击「复制全部」一键拷贝完整接入参数。</p>
+                  </div>
+                  <div class="row">
+                    <button type="button" id="btnOvCopyAll" class="btn btn-soft-primary btn-sm">复制全部</button>
+                    <button type="button" id="btnGoClients" class="btn btn-ghost btn-sm">全部客户端 →</button>
+                  </div>
                 </div>
-              </div>
-            </section>
+                <dl id="ovQuickFill" class="qf-list"></dl>
+              </section>
+            </div>
 
             <!-- PAGE 2: Visual Config Form + Advanced Raw TOML -->
             <section id="page-config" class="card hidden">
@@ -1373,70 +1425,58 @@
                   <button type="button" id="btnRefreshClients" class="btn btn-ghost btn-sm">${ICONS.refresh} 刷新</button>
                 </div>
               </div>
-              <div class="kv-grid">
-                <div class="kv-box">
-                  <span class="kv-k">OpenAI Base URL</span>
-                  <div class="kv-v">
-                    <span id="epBaseUrl" class="kv-val">—</span>
-                    <button type="button" class="btn btn-ghost btn-sm" data-copy-el="epBaseUrl">复制</button>
-                  </div>
-                </div>
-                <div class="kv-box">
-                  <span class="kv-k">当前 Model ID</span>
-                  <div class="kv-v">
-                    <span id="epModel" class="kv-val">—</span>
-                    <button type="button" class="btn btn-ghost btn-sm" data-copy-el="epModel">复制</button>
-                  </div>
-                </div>
-                <div class="kv-box">
-                  <span class="kv-k">API Key</span>
-                  <div class="kv-v">
-                    <span id="epKeyMask" class="kv-val">—</span>
-                    <button type="button" id="btnToggleKey" class="btn btn-ghost btn-sm">显示</button>
-                    <button type="button" id="btnCopyKey" class="btn btn-ghost btn-sm">复制</button>
-                  </div>
-                </div>
-              </div>
-
               <div id="clientTablist" class="tablist" role="tablist" aria-label="支持的客户端列表"></div>
 
-              <div id="clientPanel" class="card-body" role="tabpanel">
-                <div class="between" style="margin-bottom:12px;">
-                  <div>
-                    <strong id="clTitle" style="font-size:15px;">—</strong>
-                    <span id="clSub" class="ctrl-hint" style="margin-left:8px;"></span>
+              <div id="clientPanel" role="tabpanel">
+                <div class="qf-strip">
+                  <div class="qf-head">
+                    <span class="qf-head-title">
+                      <span>快捷填入参数</span>
+                      <span id="clQfBadge" class="qf-badge">DeepSeek Harness</span>
+                    </span>
+                    <button type="button" id="btnClCopyAll" class="btn btn-soft-primary btn-sm">复制全部</button>
                   </div>
-                  <span id="clFileHint" class="mono ctrl-hint"></span>
+                  <dl id="clQuickFill" class="qf-list"></dl>
                 </div>
 
-                <div class="split-2">
-                  <div>
-                    <div class="between" style="margin-bottom:8px;">
-                      <span class="ctrl-label">配置文件片段</span>
-                      <button type="button" class="btn btn-sm" data-copy-el="clSnippet">复制配置</button>
+                <div class="card-body">
+                  <div class="between" style="margin-bottom:12px;">
+                    <div>
+                      <strong id="clTitle" style="font-size:15px;">—</strong>
+                      <span id="clSub" class="ctrl-hint" style="margin-left:8px;"></span>
                     </div>
-                    <pre id="clSnippet" class="code-box"></pre>
+                    <span id="clFileHint" class="mono ctrl-hint"></span>
                   </div>
-                  <div>
-                    <div class="between" style="margin-bottom:8px;">
-                      <span class="ctrl-label">环境变量导出</span>
-                      <div class="row">
-                        <div class="seg" role="radiogroup" aria-label="Shell 语法">
-                          <label class="seg-item"><input type="radio" name="envShell" value="sh" checked><span>Bash / Zsh</span></label>
-                          <label class="seg-item"><input type="radio" name="envShell" value="ps"><span>PowerShell</span></label>
-                        </div>
-                        <button type="button" class="btn btn-sm" data-copy-el="clEnv">复制命令</button>
+
+                  <div class="split-2">
+                    <div>
+                      <div class="between" style="margin-bottom:8px;">
+                        <span class="ctrl-label">配置文件片段</span>
+                        <button type="button" class="btn btn-sm" data-copy-el="clSnippet">复制配置</button>
                       </div>
+                      <pre id="clSnippet" class="code-box"></pre>
                     </div>
-                    <pre id="clEnv" class="code-box"></pre>
-                    <p id="clNotes" class="ctrl-hint" style="margin:10px 0 0;"></p>
+                    <div>
+                      <div class="between" style="margin-bottom:8px;">
+                        <span class="ctrl-label">环境变量导出</span>
+                        <div class="row">
+                          <div class="seg" role="radiogroup" aria-label="Shell 语法">
+                            <label class="seg-item"><input type="radio" name="envShell" value="sh" checked><span>Bash / Zsh</span></label>
+                            <label class="seg-item"><input type="radio" name="envShell" value="ps"><span>PowerShell</span></label>
+                          </div>
+                          <button type="button" class="btn btn-sm" data-copy-el="clEnv">复制命令</button>
+                        </div>
+                      </div>
+                      <pre id="clEnv" class="code-box"></pre>
+                      <p id="clNotes" class="ctrl-hint" style="margin:10px 0 0;"></p>
+                    </div>
                   </div>
                 </div>
               </div>
             </section>
 
             <!-- PAGE 4: Usage Ledger & Logs -->
-            <div id="page-usage" class="hidden" style="display:flex;flex-direction:column;gap:18px;">
+            <div id="page-usage" class="hidden page-stack">
               <section class="card">
                 <div class="card-head">
                   <div>
@@ -1525,6 +1565,7 @@
     const $ = (id) => shadow.getElementById(id);
 
     /* ----- Toast System ----- */
+    let lastLiveMsg = "";
     function toast(msg, kind = "info", duration = 4500) {
       const region = $("toastRegion");
       const item = document.createElement("div");
@@ -1539,7 +1580,11 @@
       closeBtn.addEventListener("click", dismiss);
       region.appendChild(item);
       const live = $("srLive");
-      if (live) live.textContent = msg;
+      if (live) {
+        const announced = msg === lastLiveMsg ? msg + "\u00A0" : msg;
+        lastLiveMsg = announced;
+        live.textContent = announced;
+      }
       if (duration > 0) {
         const arm = () => { timer = setTimeout(() => { if (!item.matches(":hover, :focus-within")) dismiss(); else arm(); }, duration); };
         arm();
@@ -1591,13 +1636,14 @@
       return { ok: r.ok, status: r.status, data, text };
     }
 
-    async function copyRaw(text, btn) {
-      if (!text) return;
+    async function copyRaw(text, btn, toastMsg = "已复制到剪贴板") {
+      if (!text || text === "—") return;
       let copied = false;
       try {
         await navigator.clipboard.writeText(text);
         copied = true;
       } catch (_) {
+        const prevFocus = shadow.activeElement || document.activeElement;
         const ta = document.createElement("textarea");
         ta.id = "basalt-preline-copy-sink";
         ta.value = text;
@@ -1607,7 +1653,10 @@
         ta.focus();
         ta.select();
         try { copied = document.execCommand("copy"); } catch (__) { copied = false; }
-        ta.remove();
+        finally {
+          ta.remove();
+          prevFocus?.focus?.({ preventScroll: true });
+        }
       }
       if (!copied) {
         toast("复制失败，请手动选中复制", "err", 3000);
@@ -1622,7 +1671,7 @@
           btn._copyTimer = null;
         }, 1400);
       }
-      toast("已复制到剪贴板", "ok", 2200);
+      toast(toastMsg, "ok", 2200);
     }
 
     /* ----- Navigation ----- */
@@ -1663,8 +1712,11 @@
       safeStorageRemove(localStorage, STORAGE_KEY);
       state.apiKey = "";
       state.lastBaseState = null;
+      state.lastEndpointSig = null;
       state.savedConfig = null;
       state.draftConfig = null;
+      state.clientsData = null;
+      state.keyRevealed = false;
       state.busyAction = false;
       state.invalidFields.clear();
       $("topWaitGpu").disabled = true;
@@ -1722,6 +1774,7 @@
       $("authView").classList.add("hidden");
       $("appView").classList.remove("hidden");
       renderStatus(st);
+      renderClientView();
       await Promise.all([
         loadConfig({ showError: true }),
         loadClients({ showError: false }),
@@ -1744,13 +1797,21 @@
       const prevBase = state.lastBaseState;
       const base = st.state && st.state.startsWith("ready") ? "ready" : (st.state || "off");
       state.lastBaseState = base;
+      const prevEndpointSig = state.lastEndpointSig;
+      const endpointSig = `${st.model || ""}|${st.max_context || ""}|${st.quant || ""}|${st.effort || ""}|${st.vision || ""}`;
+      state.lastEndpointSig = endpointSig;
+      let clientsRefreshed = false;
       if (prevBase !== null && prevBase !== base) {
         updateDirtyIndicators();
         if (!state.busyAction && (base === "ready" || base === "off")) {
+          clientsRefreshed = true;
           loadClients();
           loadUsage();
           loadLogs();
         }
+      }
+      if (!clientsRefreshed && prevEndpointSig !== null && prevEndpointSig !== endpointSig && !state.busyAction) {
+        loadClients();
       }
 
       const info = stateLabel(st.state);
@@ -2182,11 +2243,136 @@
       }
     }
 
-    /* ----- Clients View ----- */
+    /* ----- Clients View & Quick-Fill Summary ----- */
+    const CLIENT_API_TYPES = {
+      dsh: "chat-completions",
+      claude: "anthropic-messages",
+      codex: "responses",
+      opencode: "chat-completions",
+      openai: "chat-completions",
+    };
+
+    function buildQuickFill(clientId = "dsh") {
+      const ep = state.clientsData?.endpoint || {};
+      const cid = clientId || "dsh";
+      const isClaude = cid === "claude";
+      const apiType = CLIENT_API_TYPES[cid] || "chat-completions";
+      const internalOrigin = (ep.base_url || (ep.openai_base_url || "").replace(/\/v1\/?$/, "") || location.origin).replace(/\/$/, "");
+      const origin = state.usePublicOrigin ? location.origin : internalOrigin;
+      const baseUrl = origin ? (isClaude ? origin : `${origin}/v1`) : "—";
+      const apiKey = state.apiKey || ep.api_key || "";
+      const maskedKey = apiKey ? `${apiKey.slice(0, 10)}••••••••••••` : "—";
+      const model = ep.model || state.status?.model || "—";
+      const maxCtx = Number(ep.max_context || state.status?.max_context) || 0;
+      const maxOut = maxCtx > 0 ? Math.min(131072, Math.floor(maxCtx / 2)) : 0;
+      const ctxOutText = maxCtx > 0 ? `${maxCtx} / ${maxOut}` : "—";
+      const fullText = [
+        `API 类型: ${apiType}`,
+        `Base URL: ${baseUrl}`,
+        `API Key: ${apiKey || "—"}`,
+        `模型 ID: ${model}`,
+        `上下文窗口 / 最大输出: ${ctxOutText}`,
+      ].join("\n");
+      return { apiType, baseUrl, apiKey, maskedKey, model, maxCtx, maxOut, ctxOutText, fullText };
+    }
+
+    function renderQuickFillList(el, clientId, { withLegacyIds = false } = {}) {
+      if (!el) return;
+      const qf = buildQuickFill(clientId);
+      const keyDisplay = state.keyRevealed ? (qf.apiKey || "—") : qf.maskedKey;
+      const toggleLabel = state.keyRevealed ? "隐藏" : "显示";
+      const baseIdAttr = withLegacyIds ? ' id="epBaseUrl"' : "";
+      const modelIdAttr = withLegacyIds ? ' id="epModel"' : "";
+      const keyIdAttr = withLegacyIds ? ' id="epKeyMask"' : "";
+      const toggleIdAttr = withLegacyIds ? ' id="btnToggleKey"' : "";
+      const copyKeyIdAttr = withLegacyIds ? ' id="btnCopyKey"' : "";
+
+      el.dataset.clientId = clientId;
+      el.innerHTML = `
+        <div class="qf-row">
+          <dt class="qf-k">API 类型</dt>
+          <dd class="qf-dd">
+            <span class="qf-v">${esc(qf.apiType)}</span>
+            <div class="qf-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="apiType" aria-label="复制 API 类型">复制</button>
+            </div>
+          </dd>
+        </div>
+        <div class="qf-row">
+          <dt class="qf-k">Base URL</dt>
+          <dd class="qf-dd">
+            <span${baseIdAttr} class="qf-v is-url">${esc(qf.baseUrl)}</span>
+            <div class="qf-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="baseUrl" aria-label="复制 Base URL">复制</button>
+            </div>
+          </dd>
+        </div>
+        <div class="qf-row">
+          <dt class="qf-k">API Key</dt>
+          <dd class="qf-dd">
+            <span${keyIdAttr} class="qf-v" data-qf-key-display>${esc(keyDisplay)}</span>
+            <div class="qf-actions">
+              <button type="button"${toggleIdAttr} class="btn btn-ghost btn-sm" data-qf-toggle-key aria-label="${toggleLabel} API Key">${toggleLabel}</button>
+              <button type="button"${copyKeyIdAttr} class="btn btn-ghost btn-sm" data-qf-copy="apiKey" aria-label="复制 API Key">复制</button>
+            </div>
+          </dd>
+        </div>
+        <div class="qf-row">
+          <dt class="qf-k">模型 ID</dt>
+          <dd class="qf-dd">
+            <span${modelIdAttr} class="qf-v">${esc(qf.model)}</span>
+            <div class="qf-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="model" aria-label="复制模型 ID">复制</button>
+            </div>
+          </dd>
+        </div>
+        <div class="qf-row">
+          <dt class="qf-k">上下文窗口 / 最大输出</dt>
+          <dd class="qf-dd">
+            <span class="qf-v tabular">${esc(qf.ctxOutText)}</span>
+            <div class="qf-actions">
+              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="maxCtx" aria-label="复制上下文窗口"${qf.maxCtx ? "" : " disabled"}>复制上下文</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-qf-copy="maxOut" aria-label="复制最大输出"${qf.maxOut ? "" : " disabled"}>复制输出</button>
+            </div>
+          </dd>
+        </div>
+      `;
+    }
+
     function renderKeyMask() {
-      const k = state.apiKey;
-      $("epKeyMask").textContent = state.keyRevealed ? (k || "—") : (k ? k.slice(0, 10) + "••••••••" : "—");
-      $("btnToggleKey").textContent = state.keyRevealed ? "隐藏" : "显示";
+      const k = state.apiKey || state.clientsData?.endpoint?.api_key || "";
+      const text = state.keyRevealed ? (k || "—") : (k ? `${k.slice(0, 10)}••••••••••••` : "—");
+      const label = state.keyRevealed ? "隐藏" : "显示";
+      shadow.querySelectorAll("[data-qf-key-display]").forEach((el) => { el.textContent = text; });
+      shadow.querySelectorAll("[data-qf-toggle-key]").forEach((btn) => {
+        btn.textContent = label;
+        btn.setAttribute("aria-label", `${label} API Key`);
+      });
+    }
+
+    function bindQuickFillActions(el) {
+      if (!el) return;
+      el.addEventListener("click", (e) => {
+        const toggleBtn = e.target.closest("[data-qf-toggle-key]");
+        if (toggleBtn) {
+          state.keyRevealed = !state.keyRevealed;
+          renderKeyMask();
+          return;
+        }
+        const copyBtn = e.target.closest("[data-qf-copy]");
+        if (!copyBtn) return;
+        const field = copyBtn.dataset.qfCopy;
+        const qf = buildQuickFill(el.dataset.clientId || "dsh");
+        const valueMap = {
+          apiType: qf.apiType,
+          baseUrl: qf.baseUrl,
+          apiKey: qf.apiKey,
+          model: qf.model,
+          maxCtx: qf.maxCtx ? String(qf.maxCtx) : "",
+          maxOut: qf.maxOut ? String(qf.maxOut) : "",
+        };
+        copyRaw(valueMap[field] || "", copyBtn);
+      });
     }
 
     function rewriteClientOrigin(text) {
@@ -2198,13 +2384,17 @@
     }
 
     function renderClientView(focusSelected = false) {
-      const ep = state.clientsData?.endpoint || {};
-      $("epBaseUrl").textContent = state.usePublicOrigin ? `${location.origin}/v1` : (ep.openai_base_url || "—");
-      $("epModel").textContent = ep.model || "—";
+      renderQuickFillList($("ovQuickFill"), "dsh", { withLegacyIds: false });
       const list = state.clientsData?.clients || [];
       const active = list.find((c) => c.id === state.activeClientId) || list[0];
-      if (!active) return;
+      if (!active) {
+        renderQuickFillList($("clQuickFill"), state.activeClientId || "dsh", { withLegacyIds: true });
+        return;
+      }
       state.activeClientId = active.id;
+      const badge = $("clQfBadge");
+      if (badge) badge.textContent = active.label;
+      renderQuickFillList($("clQuickFill"), active.id, { withLegacyIds: true });
 
       const tablist = $("clientTablist");
       tablist.innerHTML = list.map((c) => {
@@ -2249,7 +2439,6 @@
         const parsed = await readJsonSafe(r);
         if (!parsed.ok || !parsed.data) throw new Error(parsed.data?.error?.message || `HTTP ${parsed.status}`);
         state.clientsData = parsed.data;
-        renderKeyMask();
         renderClientView();
       } catch (e) {
         if (showError && e.message !== "unauthorized") toast("刷新客户端配置失败：" + e.message, "err", 4000);
@@ -2565,14 +2754,21 @@
     bindNumField("fOrphanBoot", { min: 0.5, max: 600, setter: (n) => { state.draftConfig.colab.orphan_boot_s = n; } });
     bindField("fStrictModel", (el) => { state.draftConfig.proxy.strict_model = el.checked; });
 
-    // Clients controls
+    // Clients & Quick-Fill controls
+    bindQuickFillActions($("ovQuickFill"));
+    bindQuickFillActions($("clQuickFill"));
+    $("btnOvCopyAll").addEventListener("click", (e) => {
+      copyRaw(buildQuickFill("dsh").fullText, e.currentTarget, "已复制全部接入参数（含完整 API Key）");
+    });
+    $("btnClCopyAll").addEventListener("click", (e) => {
+      copyRaw(buildQuickFill(state.activeClientId || "dsh").fullText, e.currentTarget, "已复制全部接入参数（含完整 API Key）");
+    });
+    $("btnGoClients").addEventListener("click", () => setPage("clients"));
     $("btnRefreshClients").addEventListener("click", () => loadClients({ showError: true }));
     $("chkPublicOrigin")?.addEventListener("change", (e) => {
       state.usePublicOrigin = e.target.checked;
       renderClientView();
     });
-    $("btnToggleKey").addEventListener("click", () => { state.keyRevealed = !state.keyRevealed; renderKeyMask(); });
-    $("btnCopyKey").addEventListener("click", (e) => copyRaw(state.apiKey, e.currentTarget));
     shadow.querySelectorAll("[data-copy-el]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const target = $(btn.dataset.copyEl);
