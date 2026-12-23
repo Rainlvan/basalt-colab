@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Basalt Console · Preline UI
 // @namespace    https://github.com/Rainlvan/basalt-colab
-// @version      1.4.1
+// @version      1.5.0
 // @description  Preline UI 风格全中文控制面板，整页接管 basalt-colab /_console，支持场景一键切换、可视化配置表单、实时指标、CU 账单与日志过滤
 // @author       Rainlvan
 // @match        https://tencent.akagicv.com:2096/_console*
@@ -183,6 +183,7 @@
   ];
 
   const STEP_LABELS = {
+    allocated: "已分配 Colab G4 GPU 实例",
     stage0: "检测到本地 NVMe 高速暂存区",
     plan: "计算 RAM / SSD 存储布局",
     patch: "下载 Abliteration 向量补丁 (43 KB)",
@@ -282,18 +283,247 @@
     return { hot, cold };
   }
 
-  function stateLabel(state) {
-    if (!state) return { text: "未知", cls: "off" };
-    if (state === "off") return { text: "已关闭", cls: "off" };
-    if (state === "starting") return { text: "启动中", cls: "starting" };
-    if (state === "stopping") return { text: "停止中", cls: "stopping" };
-    if (state.startsWith("ready")) {
+  function findScenarioMeta(quant) {
+    return PRIMARY_SCENARIOS.find((x) => x.quant === quant) || null;
+  }
+
+  function parseAllocStage(stage) {
+    if (!stage) return null;
+    const m = String(stage).match(
+      /waiting for G4 GPU \(attempt (\d+), elapsed ([^,)]+?)(?: \/ ([^,)]+))?(, cooldown)?, retry in (\d+)s\)/i
+    );
+    if (!m) return null;
+    return {
+      isWaiting: true,
+      attempt: Number(m[1]) || 1,
+      elapsed: m[2].trim(),
+      cap: m[3] ? m[3].trim() : "",
+      cooldown: Boolean(m[4]),
+      retryIn: Number(m[5]) || 1,
+    };
+  }
+
+  function formatStageZh(stage, steps) {
+    const raw = String(stage || "").trim();
+    const alloc = parseAllocStage(raw);
+    if (alloc) {
+      const capPart = alloc.cap ? ` / 上限 ${alloc.cap}` : "";
+      const coolPart = alloc.cooldown ? " · 限流冷却中" : "";
+      return `正在向 Colab 排队申请 G4 GPU（第 ${alloc.attempt} 次尝试 · 已等待 ${alloc.elapsed}${capPart}${coolPart} · ${alloc.retryIn} 秒后重试）`;
+    }
+    const low = raw.toLowerCase();
+    if (!raw) {
+      return (steps && steps.length > 0) ? "正在初始化模型与推理服务..." : "正在向 Colab 申请 G4 GPU（尚未计费）";
+    }
+    if (low === "allocating a g4 gpu") return "正在向 Colab 申请 G4 GPU（尚未分配，0 CU 计费）";
+    if (low === "uploading the boot files") return "已分到 G4 GPU，正在上传引导环境";
+    if (low === "downloading the model and preparing basalt") return "正在并行下载模型权重并准备 Basalt 引擎";
+    if (low === "downloading the model") return "正在下载模型权重";
+    if (low === "preparing basalt") return "正在准备 Basalt 引擎";
+    if (low === "loading the model onto gpu + ram") return "正在将权重加载至 GPU VRAM 与内存";
+    if (low === "reclaiming backbone storage") return "正在回收临时骨干权重存储空间";
+    if (low === "loading the engram table") return "正在加载 Engram 查表索引";
+    if (low === "warming up") return "正在执行首 Token 预热推理";
+    if (low === "opening the endpoint") return "正在建立安全隧道并开放推理接口";
+    return raw;
+  }
+
+  function isPreAlloc(st) {
+    const steps = Array.isArray(st?.steps) ? st.steps : [];
+    const hasRan = st?.ran !== null && st?.ran !== undefined;
+    return steps.length === 0 && !hasRan;
+  }
+
+  function formatErrorZh(raw, lastStop = null) {
+    const text = String(raw || "").trim();
+    if (!text) return null;
+    if (/start cancelled/i.test(text)) {
+      const rm = text.match(/start cancelled\s*\(([^)]+)\)/i);
+      const rawReason = rm ? rm[1].trim() : "";
+      const isManual = !rawReason || /^(down|manual|manual down|user)$/i.test(rawReason);
+      const billedCu = lastStop && lastStop.cu !== null && lastStop.cu !== undefined ? Number(lastStop.cu) : 0;
+      const billedRan = lastStop && lastStop.ran !== null && lastStop.ran !== undefined ? Number(lastStop.ran) : 0;
+      const wasBilled = billedCu > 0 || billedRan > 0;
+      const reasonZh = isManual ? "手动取消" : formatStopReasonZh(rawReason);
+      const title = isManual ? "上次启动已手动取消" : `上次启动已中止（${reasonZh}）`;
+      const detail = wasBilled
+        ? `GPU 已分配并运行 ${mmss(billedRan)}（估算消耗 ${billedCu.toFixed(2)} CU），现已停止释放。`
+        : "未分配 Colab G4 实例，本次 0 CU 消耗。";
       return {
-        text: state.includes("reconnecting") ? "隧道重连中" : "运行中",
-        cls: state.includes("reconnecting") ? "starting" : "ready",
+        tone: isManual && !wasBilled ? "info" : "warn",
+        title,
+        detail,
+        summary: wasBilled
+          ? `${title}（已用 ${mmss(billedRan)} · 约 ${billedCu.toFixed(2)} CU）`
+          : `${title}（0 CU 消耗）`,
+        showLogBtn: !isManual,
       };
     }
-    return { text: state, cls: "off" };
+    // Check VM-side and lifecycle errors BEFORE Colab HTTP allocation codes so HF/VM HTTP errors aren't misattributed.
+    if (/boot failed on VM:/i.test(text)) {
+      const sub = text.replace(/^.*boot failed on VM:\s*/i, "");
+      return {
+        tone: "danger",
+        title: "GPU 端引导启动失败",
+        detail: sub || text,
+        summary: "GPU 端引导启动失败：" + (sub || text),
+        showLogBtn: true,
+      };
+    }
+    if (/boot did not finish/i.test(text)) {
+      return {
+        tone: "danger",
+        title: "G4 启动超时",
+        detail: "VM 在限定时间内未完成就绪，请点击右侧查看日志定位具体卡住的步骤。",
+        summary: "G4 启动超时，请查看日志",
+        showLogBtn: true,
+      };
+    }
+    if (/tunnel kept failing|VM disappeared/i.test(text)) {
+      return {
+        tone: "danger",
+        title: "SSH 隧道中断或 Colab VM 被意外回收",
+        detail: "启动过程中与 GPU 实例失联，请检查日志后重新尝试。",
+        summary: "SSH 隧道中断或 VM 被回收",
+        showLogBtn: true,
+      };
+    }
+    if (/stop in progress/i.test(text)) {
+      return {
+        tone: "warn",
+        title: "正在停止上一次会话",
+        detail: "请等待状态变为「已关闭」后再重新启动。",
+        summary: "正在停止上一次会话，请稍候",
+        showLogBtn: false,
+      };
+    }
+    if (/below min_balance/i.test(text)) {
+      return {
+        tone: "danger",
+        title: "Colab CU 余额低于开机保护阈值",
+        detail: `${text}。请在「参数配置」调低「最低 CU 余额保护」或充值后重试。`,
+        summary: "Colab CU 余额低于开机保护阈值",
+        showLogBtn: false,
+      };
+    }
+    if (/orphan runtime/i.test(text)) {
+      return {
+        tone: "danger",
+        title: "检测到未纳管的孤儿 Colab 实例，已自动中止启动",
+        detail: `为防止持续扣费已中止启动。${text}`,
+        summary: "检测到孤儿 Colab 实例，已自动中止以防扣费",
+        showLogBtn: true,
+      };
+    }
+
+    // Strip lifecycle.py's generic wrapper prefix before matching Colab allocation error details.
+    const hasAllocWrapper = /^no G4 GPU from Colab[^:]*:\s*/i.test(text);
+    const brief = hasAllocWrapper ? text.replace(/^no G4 GPU from Colab[^:]*:\s*/i, "").trim() : text;
+    const briefClip = brief.slice(0, 220);
+
+    if (/cannot read your balance|login expired|not logged in|\boauth\b|unauthenticated|unauthorized|forbidden|HTTP 40[13]|\b40[13]\b/i.test(brief)) {
+      return {
+        tone: "danger",
+        title: "Colab 登录授权失效或无权限",
+        detail: `请在服务器重新运行 basalt-colab setup 检查 Google OAuth 授权。原始信息：${briefClip}`,
+        summary: "Colab OAuth 登录失效或无权限，请查看日志",
+        showLogBtn: true,
+      };
+    }
+    if (/HTTP 429|\b429\b|rate.?limit|too many requests/i.test(brief)) {
+      return {
+        tone: "danger",
+        title: "触发 Colab 申请限流（HTTP 429 · 0 CU 消耗）",
+        detail: `短时间内申请过于频繁，建议等待几分钟后再试。原始信息：${briefClip}`,
+        summary: "触发 Colab 申请限流（HTTP 429），请稍后再试",
+        showLogBtn: true,
+      };
+    }
+    if (/HTTP 412|\b412\b|precondition/i.test(brief)) {
+      return {
+        tone: "danger",
+        title: "Colab 会话并发或前置条件冲突（HTTP 412）",
+        detail: `账号下可能已有其他正在运行的 Colab 会话占用配额，请先检查 colab sessions 或网页端会话。原始信息：${briefClip}`,
+        summary: "Colab 会话并发或前置条件冲突（HTTP 412）",
+        showLogBtn: true,
+      };
+    }
+    if (/insufficient.*compute|no compute units|allocation refused/i.test(brief)) {
+      return {
+        tone: "danger",
+        title: "Colab 计算单元 (CU) 不足或配额被拒",
+        detail: `当前套餐或账户缺少可用 CU，或被后端拒绝分配。原始信息：${briefClip}`,
+        summary: "Colab 计算单元不足或配额被拒",
+        showLogBtn: true,
+      };
+    }
+    if (/HTTP 503|\b503\b/i.test(brief)) {
+      return {
+        tone: "danger",
+        title: "未能分到 Colab G4 GPU（HTTP 503 · 0 CU 消耗）",
+        detail: `Colab 后端未能分配 G4（常见原因：当前出口地区 G4 池缺货、高峰期拥挤，或账号尚未在浏览器访问 colab.research.google.com 确认服务条款）。建议换时段重试或先在 Colab 网页端测试 G4。原始信息：${briefClip}`,
+        summary: "Colab 暂未分到 G4 GPU（HTTP 503，未扣费）",
+        showLogBtn: true,
+      };
+    }
+    if (hasAllocWrapper) {
+      return {
+        tone: "danger",
+        title: "未能分到 Colab G4 GPU（0 CU 消耗）",
+        detail: briefClip ? `Colab 返回：${briefClip}` : text,
+        summary: "未能分到 Colab G4 GPU，请查看日志",
+        showLogBtn: true,
+      };
+    }
+    return {
+      tone: "danger",
+      title: "上次启动失败",
+      detail: text,
+      summary: "上次启动失败：" + text,
+      showLogBtn: true,
+    };
+  }
+
+  function formatStopReasonZh(reason) {
+    const r = String(reason || "").trim();
+    if (!r) return "—";
+    const low = r.toLowerCase();
+    const idleM = low.match(/^idle\s+([\d.]+)\s*min$/);
+    if (idleM) return `空闲 ${idleM[1]} 分钟自动关机`;
+    if (low === "idle" || low === "idle stop") return "空闲自动关机";
+    const hardM = low.match(/^hard stop after\s+([\d.]+)\s*h$/);
+    if (hardM) return `运行满 ${hardM[1]} 小时上限关机`;
+    if (low.includes("hard stop") || low.includes("max_hours")) return "达到最长运行上限";
+    if (low === "down" || low === "manual" || low === "manual down" || low === "user") return "手动停止";
+    if (low === "restart") return "配置变更重启";
+    if (low === "start failed") return "启动失败自动清理";
+    if (low === "proxy exit") return "代理服务退出";
+    if (low === "all waiting clients disconnected") return "等待客户端均已断开";
+    if (low === "session gone") return "Colab 会话意外断开";
+    if (low === "tunnel repair failed" || low.startsWith("tunnel failed")) return "SSH 隧道重连失败";
+    if (low === "retrying the stop") return "重试安全停机";
+    if (low.includes("tunnel created")) return "防异常计费保护停止";
+    return r;
+  }
+
+  function stateLabel(st) {
+    const raw = typeof st === "string" ? st : st?.state;
+    if (!raw) return { text: "状态未知", cls: "off" };
+    if (raw === "off") return { text: "已关闭 · 0 计费", cls: "off" };
+    if (raw === "starting") {
+      const alloc = parseAllocStage(st?.stage);
+      if (isPreAlloc(st)) {
+        return { text: alloc ? "排队等卡中" : "申请 GPU 中", cls: "starting" };
+      }
+      return { text: "加载模型中", cls: "starting" };
+    }
+    if (raw === "stopping") return { text: "正在关闭", cls: "stopping" };
+    if (raw.startsWith("ready")) {
+      if (raw.includes("reconnecting")) return { text: "隧道重连中", cls: "starting" };
+      const active = Number(st?.active) || 0;
+      return { text: active > 0 ? `推理中 (${active})` : "运行中 · 待命", cls: "ready" };
+    }
+    return { text: raw, cls: "off" };
   }
 
   /* ---------- Preline UI Stylesheet (Shadow DOM Scoped) ---------- */
@@ -629,6 +859,40 @@
       font-size: 14px;
     }
     .alert-danger { background: var(--danger-soft); border-color: rgba(220, 38, 38, 0.25); color: var(--danger); }
+    .alert-warn { background: var(--warn-soft); border-color: rgba(217, 119, 6, 0.28); color: var(--warn); }
+    .alert-info { background: var(--primary-soft); border-color: rgba(37, 99, 235, 0.22); color: var(--primary); }
+    .alert-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+    .alert-title { font-weight: 600; color: inherit; line-height: 1.4; }
+    .alert-desc { font-size: 13px; color: var(--text-2); line-height: 1.5; }
+    .alert-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .boot-alert {
+      margin-top: 12px; padding: 11px 14px; border-radius: var(--radius);
+      border: 1px solid rgba(217, 119, 6, 0.28); background: var(--warn-soft);
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      font-size: 13px; color: var(--text-2);
+    }
+    .boot-alert.severe {
+      border-color: rgba(220, 38, 38, 0.28); background: var(--danger-soft);
+    }
+    .boot-alert-title { font-weight: 600; color: var(--warn); margin-bottom: 2px; }
+    .boot-alert.severe .boot-alert-title { color: var(--danger); }
+    .boot-empty-hint {
+      margin: 4px 0 0; font-size: 13px; color: var(--muted); line-height: 1.5;
+    }
+    .boot-meta-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      margin-bottom: 10px; font-size: 13px; color: var(--muted);
+    }
+    .boot-pill {
+      display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 9999px;
+      font-size: 12px; font-weight: 600;
+      background: var(--surface-2); color: var(--text-2); border: 1px solid var(--border);
+    }
+    .boot-pill.free { background: var(--success-soft); color: var(--success); border-color: rgba(5, 150, 105, 0.22); }
+    .boot-pill.billing { background: var(--warn-soft); color: var(--warn); border-color: rgba(217, 119, 6, 0.25); }
+    .field-error {
+      font-size: 12px; color: var(--danger); margin-top: 2px; line-height: 1.4;
+    }
 
     /* KPI Strip (Preline 4-col Stat Cards) */
     .kpi-grid {
@@ -662,23 +926,46 @@
       display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     }
 
-    /* Boot Stepper */
-    .progress-track {
-      height: 6px; border-radius: 9999px; background: var(--surface-2); overflow: hidden; margin-bottom: 14px;
+    /* Boot Stepper (modern-web-guidance: native <progress> with determinate & indeterminate states) */
+    .boot-progress {
+      appearance: none; -webkit-appearance: none;
+      display: block; width: 100%; height: 7px; margin: 0 0 12px;
+      border: 0 solid; border-radius: 9999px;
+      background: var(--surface-2);
+      overflow: clip;
+      container-type: inline-size;
+      --progress-bar-fill: var(--primary);
+      --progress-bar-indeterminate-size: 32%;
+      --progress-bar-indeterminate-duration: 1.5s;
     }
-    .progress-fill {
-      position: relative; overflow: hidden;
-      height: 100%; border-radius: 9999px; background: var(--primary);
-      transition: width 320ms var(--ease-out), background-color 240ms ease-out;
+    .boot-progress.done { --progress-bar-fill: var(--success); }
+    .boot-progress.warn { --progress-bar-fill: var(--warn); }
+    .boot-progress::-webkit-progress-bar { background: transparent; }
+    .boot-progress::-webkit-progress-value {
+      background: var(--progress-bar-fill);
+      border-radius: 9999px;
+      transition: inline-size 300ms var(--ease-out), background-color 220ms ease-out;
+      animation: var(--progress-bar-animation, revert-rule);
     }
-    .progress-fill.done { background: var(--success); }
-    @media (prefers-reduced-motion: no-preference) {
-      .progress-fill:not(.done)::after {
-        content: ""; position: absolute; inset: 0;
-        background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.35) 50%, transparent 100%);
-        transform: translateX(-100%);
-        animation: barShimmer 1.8s ease-in-out infinite;
+    .boot-progress::-moz-progress-bar {
+      background: var(--progress-bar-fill);
+      border-radius: 9999px;
+      transition: inline-size 300ms var(--ease-out), background-color 220ms ease-out;
+      animation: var(--progress-bar-animation, revert-rule);
+    }
+    .boot-progress:indeterminate {
+      --progress-bar-animation: progressBarIndeterminate var(--progress-bar-indeterminate-duration) infinite linear;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .boot-progress { --progress-bar-indeterminate-duration: 8s; }
+    }
+    @keyframes progressBarIndeterminate {
+      from, to {
+        inline-size: var(--progress-bar-indeterminate-size);
+        margin-right: auto;
       }
+      from { translate: -100%; }
+      to { translate: 100cqi; }
     }
     .step-list {
       list-style: none; margin: 0; padding: 0;
@@ -1134,10 +1421,6 @@
       0% { transform: scale(0.9); opacity: 0.7; }
       100% { transform: scale(2.1); opacity: 0; }
     }
-    @keyframes barShimmer {
-      0% { transform: translateX(-100%); }
-      100% { transform: translateX(100%); }
-    }
     @keyframes barRise {
       from { transform: scaleY(0.12); opacity: 0.4; }
       to { transform: scaleY(1); opacity: 1; }
@@ -1261,7 +1544,12 @@
       includeVmLogs: false,
       logQuery: "",
       logLevel: "all", // all | warn | steps
-      busyAction: false,
+      savingConfig: false,
+      controlAction: null, // null | "start" | "restart" | "stop"
+      controlAbort: null,
+      waitGpuTouched: false,
+      dismissedErrorKey: null,
+      skipBeforeUnload: false,
       sseAbort: null,
       invalidFields: new Set(),
     };
@@ -1342,13 +1630,13 @@
               <span id="topModelSummary" class="topbar-model">正在同步状态...</span>
             </div>
             <div class="topbar-right">
-              <label class="switch-label" title="开启后当 G4 暂无空闲配额时自动排队重试">
+              <label id="topWaitGpuLabel" class="switch-label" title="本次启动生效：开启后若 Colab 暂无空闲 G4 将持续重试，关闭则尝试数次后自动停止">
                 <input id="topWaitGpu" type="checkbox" role="switch" switch disabled>
-                <span>等待 GPU</span>
+                <span>无卡时排队</span>
               </label>
               <button type="button" id="btnStartG4" class="btn btn-primary btn-sm">${ICONS.play} 启动 G4</button>
               <button type="button" id="btnRestartG4" class="btn btn-warn btn-sm hidden">${ICONS.refresh} 重启 G4</button>
-              <button type="button" id="btnStopG4" class="btn btn-soft-danger btn-sm hidden" disabled>${ICONS.stop} 停止</button>
+              <button type="button" id="btnStopG4" class="btn btn-soft-danger btn-sm hidden" disabled>${ICONS.stop} 停止 G4</button>
               <a id="btnWebUi" class="btn btn-sm hidden" href="/" target="_blank" rel="noopener">Basalt Web UI</a>
               <span class="topbar-sep" aria-hidden="true"></span>
               <button type="button" id="btnTheme" class="btn btn-ghost btn-icon" title="切换主题" aria-label="切换主题">${ICONS.moon}</button>
@@ -1374,9 +1662,16 @@
           </nav>
 
           <main class="main">
-            <!-- Global Error Banner -->
+            <!-- Global Error / Notice Banner -->
             <div id="errBanner" class="alert alert-danger hidden" role="alert">
-              <span id="errText"></span>
+              <div class="alert-body">
+                <div id="errTitle" class="alert-title"></div>
+                <div id="errText" class="alert-desc"></div>
+              </div>
+              <div class="alert-actions">
+                <button type="button" id="btnErrLogs" class="btn btn-sm hidden">查看日志</button>
+                <button type="button" id="btnErrDismiss" class="btn btn-ghost btn-icon" aria-label="关闭提示" title="关闭提示">${ICONS.close}</button>
+              </div>
             </div>
 
             <!-- Live KPI Strip (Always visible above workspace views) -->
@@ -1384,17 +1679,17 @@
               <div class="kpi-card">
                 <p class="kpi-label">推理吞吐</p>
                 <p id="kpiSpeed" class="kpi-value tabular">—</p>
-                <p id="kpiHit" class="kpi-sub tabular">VRAM 命中 — · PCIe —</p>
+                <p id="kpiHit" class="kpi-sub tabular">待机中 · 启动后显示实时 tok/s 与命中率</p>
               </div>
               <div class="kpi-card">
-                <p class="kpi-label">活跃与空闲</p>
-                <p id="kpiActivity" class="kpi-value tabular">已关闭</p>
-                <p id="kpiIdle" class="kpi-sub tabular">发送请求或点击启动 G4 开机</p>
+                <p class="kpi-label">运行状态</p>
+                <p id="kpiActivity" class="kpi-value tabular">未开机</p>
+                <p id="kpiIdle" class="kpi-sub tabular">关机状态 0 计费 · 点击右上角启动 G4</p>
               </div>
               <div class="kpi-card">
                 <p class="kpi-label">本次会话消耗</p>
                 <p id="kpiSessionCu" class="kpi-value tabular">0.00 CU</p>
-                <p id="kpiRan" class="kpi-sub tabular">关机状态 0 CU 计费</p>
+                <p id="kpiRan" class="kpi-sub tabular">当前未运行，不产生任何费用</p>
               </div>
               <div class="kpi-card">
                 <p class="kpi-label">本月累计 CU</p>
@@ -1407,14 +1702,30 @@
             <section id="bootCard" class="card hidden" aria-label="启动进度">
               <details id="bootDetails" open>
                 <summary class="boot-compact-summary">
-                  <span class="row" style="gap:8px;">
+                  <span class="row" style="gap:8px;min-width:0;">
                     <strong id="bootTitle" style="color:var(--text);">G4 启动进度</strong>
+                    <span id="bootBillingPill" class="boot-pill free">尚未计费 · 0 CU</span>
                     <span id="bootStageText" class="ctrl-hint">正在准备环境...</span>
                   </span>
-                  <span id="bootPct" class="mono tabular" style="font-size:13px;font-weight:600;color:var(--primary);">0%</span>
+                  <span id="bootPct" class="mono tabular" style="font-size:13px;font-weight:600;color:var(--primary);flex-shrink:0;">等待分配</span>
                 </summary>
-                <div class="card-body" style="padding-top:4px;border-top:1px solid var(--border);">
-                  <div class="progress-track"><div id="bootBar" class="progress-fill" style="width:0%;"></div></div>
+                <div class="card-body" style="padding-top:10px;border-top:1px solid var(--border);">
+                  <progress id="bootBar" class="boot-progress" max="100" aria-labelledby="bootTitle"></progress>
+                  <div class="boot-meta-bar">
+                    <span id="bootSubHint">正在向 Colab 申请 G4 实例...</span>
+                    <button type="button" id="btnBootLogs" class="btn btn-ghost btn-sm">查看实时日志 →</button>
+                  </div>
+                  <div id="bootRetryAlert" class="boot-alert hidden" role="status">
+                    <div class="alert-body">
+                      <div id="bootRetryTitle" class="boot-alert-title"></div>
+                      <div id="bootRetryDesc"></div>
+                    </div>
+                    <div class="alert-actions">
+                      <button type="button" id="btnBootAlertLogs" class="btn btn-sm">查看失败日志</button>
+                      <button type="button" id="btnBootAlertCancel" class="btn btn-soft-danger btn-sm">取消排队</button>
+                    </div>
+                  </div>
+                  <p id="bootStepsEmpty" class="boot-empty-hint hidden">第 1 步（Colab 分配 G4 GPU）完成后才会开始下载权重与计费，此时可随时取消且不会扣除任何 CU。</p>
                   <ul id="bootSteps" class="step-list"></ul>
                 </div>
               </details>
@@ -1470,6 +1781,7 @@
                       </select>
                       <div id="ovCustomUrlWrap" class="hidden" style="margin-top:4px;">
                         <input id="ovCustomUrl" class="input input-sm mono" type="url" aria-label="自定义 .basalt Pack URL" placeholder="https://huggingface.co/.../model.basalt">
+                        <span id="ovCustomUrlErr" class="field-error hidden">请输入以 http:// 或 https:// 开头、且不含单引号的完整 .basalt URL</span>
                       </div>
                     </div>
                   </div>
@@ -1626,8 +1938,16 @@
                     <input id="fMinBal" class="input tabular" type="number" min="0" max="100000" step="1">
                   </div>
                   <div class="field">
-                    <label for="fWaitGpuMin">等待空闲 GPU 上限 (分钟，0=无限)</label>
+                    <label for="fWaitGpuMin">无卡排队等待上限 (分钟，0=无限)</label>
                     <input id="fWaitGpuMin" class="input tabular" type="number" min="0" max="1440" step="5">
+                    <span class="field-help">开启排队时生效，建议不超过 30–60 分钟</span>
+                  </div>
+                  <div class="field" style="justify-content:center;">
+                    <label class="switch-label" style="margin-top:18px;">
+                      <input id="fWaitGpu" type="checkbox" role="switch" switch>
+                      <span>默认开启无卡排队 (wait_gpu)</span>
+                    </label>
+                    <span class="field-help">关闭时若无空闲 G4 将尝试数次后自动停止</span>
                   </div>
                   <div class="field">
                     <label for="fOrphanBoot">孤儿启动自动取消 (秒 · 热更新)</label>
@@ -1943,7 +2263,7 @@
     /* ----- Confirm Dialog (light-dismiss + animated top-layer close) ----- */
     let activeConfirmCancel = null;
     let confirmSeq = 0;
-    function askConfirm(title, desc, okText = "确认继续", danger = true) {
+    function askConfirm(title, desc, okText = "确认继续", danger = true, cancelText = "取消") {
       const dlg = $("confirmDlg");
       const myToken = ++confirmSeq;
       if (activeConfirmCancel) {
@@ -1960,6 +2280,7 @@
         const okBtn = $("dlgOk");
         okBtn.textContent = okText;
         okBtn.className = danger ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
+        $("dlgCancel").textContent = cancelText;
 
         let settled = false;
         const finish = (val, { skipClose = false } = {}) => {
@@ -2117,20 +2438,57 @@
       setTimeout(() => $("authKeyInput")?.focus(), 20);
     }
 
+    function openLogsView({ filterWarn = false } = {}) {
+      const targetLevel = filterWarn ? "warn" : "all";
+      state.logLevel = targetLevel;
+      shadow.querySelectorAll('input[name="logLevel"]').forEach((r) => {
+        r.checked = r.value === targetLevel;
+      });
+      setPage("usage");
+      renderFilteredLogs(true);
+      requestAnimationFrame(() => {
+        const prefersReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        $("logOut")?.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "nearest" });
+      });
+    }
+
+    function getDirtySummary() {
+      const hotSet = new Set(state.configMeta.hot_fields || DEFAULT_CONFIG_META.hot_fields);
+      const { hot, cold } = computeConfigDiff(state.savedConfig, state.draftConfig, hotSet);
+      const hasChanges = hot.length > 0 || cold.length > 0;
+      const hasInvalid = state.invalidFields.size > 0;
+      return { hot, cold, hasChanges, hasInvalid, total: hot.length + cold.length };
+    }
+
+    function hasUnsavedChanges({ includeRawToml = false } = {}) {
+      if (!state.apiKey || !state.savedConfig || !state.draftConfig) return false;
+      const d = getDirtySummary();
+      const rawDirty = includeRawToml && Boolean(state.rawToml) && ($("rawTomlText")?.value ?? state.rawToml) !== state.rawToml;
+      return d.hasChanges || d.hasInvalid || rawDirty;
+    }
+
     function logout(msg) {
       safeStorageRemove(localStorage, STORAGE_KEY);
       state.apiKey = "";
+      state.status = null;
       state.lastBaseState = null;
       state.lastEndpointSig = null;
       state.savedConfig = null;
       state.draftConfig = null;
       state.clientsData = null;
       clientsReqSeq += 1;
+      controlSeq += 1;
       state.keyRevealed = false;
-      state.busyAction = false;
+      state.savingConfig = false;
+      state.controlAction = null;
+      state.waitGpuTouched = false;
+      state.dismissedErrorKey = null;
+      if (state.controlAbort) { state.controlAbort.abort(); state.controlAbort = null; }
       for (const fid of state.invalidFields) {
         $(fid)?.removeAttribute("aria-invalid");
       }
+      $("ovCustomUrl")?.removeAttribute("aria-describedby");
+      $("ovCustomUrlErr")?.classList.add("hidden");
       state.invalidFields.clear();
       if (activeConfirmCancel) {
         const prev = activeConfirmCancel;
@@ -2211,6 +2569,14 @@
       return raw.replace(/^uncensored/i, "无审查");
     }
 
+    function updateTopWaitTooltip() {
+      const lbl = $("topWaitGpuLabel");
+      if (!lbl) return;
+      const capMin = Number(state.draftConfig?.colab?.wait_gpu_min ?? state.savedConfig?.colab?.wait_gpu_min ?? state.status?.wait_gpu_min ?? 120);
+      const capText = capMin > 0 ? `最长排队 ${capMin} 分钟` : "无时间上限（请留意手动取消）";
+      lbl.title = `本次启动临时开关：开启后若 Colab 暂无空闲 G4 将持续重试（${capText}）；关闭则尝试数次后直接停止`;
+    }
+
     /* ----- Render Live Status & Boot Stepper ----- */
     function renderStatus(st) {
       state.status = st;
@@ -2220,21 +2586,33 @@
       const prevEndpointSig = state.lastEndpointSig;
       const endpointSig = `${st.model || ""}|${st.max_context || ""}|${st.quant || ""}|${st.effort || ""}|${st.vision || ""}`;
       state.lastEndpointSig = endpointSig;
+      const busyControl = state.controlAction !== null;
       let clientsRefreshed = false;
       if (prevBase !== null && prevBase !== base) {
+        if (prevBase === "off" && base === "starting") state.dismissedErrorKey = null;
         updateDirtyIndicators();
-        if (!state.busyAction && (base === "ready" || base === "off")) {
+        if (!state.savingConfig && !busyControl && (base === "ready" || base === "off")) {
           clientsRefreshed = true;
           loadClients();
           loadUsage();
           loadLogs();
         }
+        if (base === "ready") {
+          const live = $("srLive");
+          if (live) live.textContent = "Colab G4 已就绪，可以开始推理。";
+        }
       }
-      if (!clientsRefreshed && prevEndpointSig !== null && prevEndpointSig !== endpointSig && !state.busyAction) {
+      if (!clientsRefreshed && prevEndpointSig !== null && prevEndpointSig !== endpointSig && !state.savingConfig) {
         loadClients();
       }
 
-      const info = stateLabel(st.state);
+      const steps = st.steps || [];
+      const allocInfo = base === "starting" ? parseAllocStage(st.stage) : null;
+      const preAlloc = isPreAlloc(st);
+      const hasAllocated = !preAlloc;
+      const stageZh = formatStageZh(st.stage, steps);
+
+      const info = stateLabel(st);
       const pill = $("topStatusPill");
       pill.className = `status-dot-wrap ${info.cls}`;
       $("topStatusText").textContent = info.text;
@@ -2246,31 +2624,47 @@
       $("sideRef").textContent = st.basalt_ref || "—";
       $("sideCtx").textContent = formatCtx(st.max_context);
 
-      $("btnStartG4").disabled = state.busyAction || base === "ready" || base === "starting" || base === "stopping";
-      $("btnStartG4").classList.toggle("hidden", base === "ready");
-      $("btnRestartG4").classList.toggle("hidden", base === "off");
-      $("btnRestartG4").disabled = state.busyAction || base !== "ready";
-      $("btnStopG4").classList.toggle("hidden", base === "off");
-      $("btnStopG4").disabled = state.busyAction || base === "off" || base === "stopping";
+      const effectiveStarting = base === "starting" || state.controlAction === "start" || state.controlAction === "restart";
+      const effectiveStopping = base === "stopping" || state.controlAction === "stop";
+
+      const startBtn = $("btnStartG4");
+      startBtn.classList.toggle("hidden", base === "ready");
+      startBtn.disabled = state.savingConfig || effectiveStarting || effectiveStopping || base === "ready";
+      if (effectiveStarting) startBtn.innerHTML = `${ICONS.play} 启动中...`;
+      else if (effectiveStopping) startBtn.innerHTML = `${ICONS.play} 关闭中...`;
+      else startBtn.innerHTML = `${ICONS.play} 启动 G4`;
+
+      const restartBtn = $("btnRestartG4");
+      restartBtn.classList.toggle("hidden", base !== "ready");
+      restartBtn.disabled = state.savingConfig || effectiveStarting || effectiveStopping || base !== "ready";
+      restartBtn.innerHTML = state.controlAction === "restart" ? `${ICONS.refresh} 重启中...` : `${ICONS.refresh} 重启 G4`;
+
+      // Foolproofing: NEVER lock out Stop/Cancel while starting or waiting for GPU!
+      const stopBtn = $("btnStopG4");
+      const showStop = effectiveStarting || base === "ready" || effectiveStopping;
+      stopBtn.classList.toggle("hidden", !showStop);
+      stopBtn.disabled = !showStop || effectiveStopping;
+      if (effectiveStopping) stopBtn.innerHTML = `${ICONS.stop} 正在停止...`;
+      else if (effectiveStarting && base !== "ready") stopBtn.innerHTML = `${ICONS.stop} 取消启动`;
+      else stopBtn.innerHTML = `${ICONS.stop} 停止 G4`;
+      const alertCancelBtn = $("btnBootAlertCancel");
+      if (alertCancelBtn) alertCancelBtn.disabled = effectiveStopping;
+
       $("btnWebUi").classList.toggle("hidden", base !== "ready");
+      $("topWaitGpu").disabled = !state.draftConfig || effectiveStarting || effectiveStopping;
+      updateTopWaitTooltip();
 
-      // Update action button label & tone on scenario/config footers
-      const isReady = base === "ready";
-      const applyBtnCls = isReady ? "btn btn-warn btn-sm" : "btn btn-soft-primary btn-sm";
-      const applyLabel = isReady ? "保存并重启 G4" : "保存并启动 G4";
-      for (const id of ["btnOvSaveApply", "btnCfgSaveRestart"]) {
-        const b = $(id);
-        if (b) {
-          b.textContent = applyLabel;
-          b.className = applyBtnCls;
-          b.disabled = state.busyAction || state.invalidFields.size > 0 || !state.draftConfig || base === "starting" || base === "stopping";
-        }
-      }
+      updateDirtyIndicators();
 
+      // Global Error / Notice Banner (human-readable Chinese + dismissible, no ARIA churn on unchanged ticks)
       const errBanner = $("errBanner");
-      if (st.last_error && base === "off") {
-        errBanner.classList.remove("hidden");
-        $("errText").textContent = "上次启动失败：" + st.last_error;
+      const errInfo = (st.last_error && base === "off") ? formatErrorZh(st.last_error, st.last_stop) : null;
+      if (errInfo && state.dismissedErrorKey !== st.last_error) {
+        const cls = `alert alert-${errInfo.tone}`;
+        if (errBanner.className !== cls) errBanner.className = cls;
+        if ($("errTitle").textContent !== errInfo.title) $("errTitle").textContent = errInfo.title;
+        if ($("errText").textContent !== errInfo.detail) $("errText").textContent = errInfo.detail;
+        $("btnErrLogs").classList.toggle("hidden", !errInfo.showLogBtn);
       } else {
         errBanner.classList.add("hidden");
       }
@@ -2278,42 +2672,124 @@
       const b = st.basalt || {};
       const spd = b.busy && b.live_tok_s != null ? b.live_tok_s : b.last_tok_s;
       $("kpiSpeed").textContent = spd != null ? `${spd.toFixed(1)} tok/s` : "—";
-      const hit = b.hit_rate != null ? `${(b.hit_rate * 100).toFixed(1)}%` : "—";
-      const pcie = b.pcie_share != null ? `${(b.pcie_share * 100).toFixed(1)}%` : "—";
-      $("kpiHit").textContent = `VRAM 命中 ${hit} · PCIe ${pcie}`;
+      if (base === "ready" && (b.hit_rate != null || b.pcie_share != null)) {
+        const hit = b.hit_rate != null ? `${(b.hit_rate * 100).toFixed(1)}%` : "—";
+        const pcie = b.pcie_share != null ? `${(b.pcie_share * 100).toFixed(1)}%` : "—";
+        $("kpiHit").textContent = `VRAM 命中 ${hit} · PCIe 流量 ${pcie}`;
+      } else if (base === "ready") {
+        $("kpiHit").textContent = "已就绪 · 收到首个请求后显示实时吞吐";
+      } else if (base === "starting") {
+        $("kpiHit").textContent = "正在启动中 · 就绪后显示实时 tok/s";
+      } else {
+        $("kpiHit").textContent = "待机中 · 启动后显示实时 tok/s 与命中率";
+      }
 
       if (base === "ready") {
         const left = Math.min((st.idle_stop_min || 30) * 60 - (st.idle_s || 0), (st.max_hours || 6) * 3600 - (st.ran || 0));
-        $("kpiActivity").textContent = st.active ? `${st.active} 个活跃请求` : `空闲 ${mmss(st.idle_s)}`;
-        $("kpiIdle").textContent = `预计 ${mmss(left)} 后自动关机 · 已服务 ${st.served || 0} 次`;
+        $("kpiActivity").textContent = st.active ? `${st.active} 个推理进行中` : `空闲 ${mmss(st.idle_s)}`;
+        $("kpiIdle").textContent = `预计 ${mmss(left)} 后自动关机 · 本次已服务 ${st.served || 0} 次`;
       } else if (base === "starting") {
-        $("kpiActivity").textContent = "正在启动";
-        $("kpiIdle").textContent = st.stage || "正在分配 G4 实例...";
+        if (preAlloc) {
+          $("kpiActivity").textContent = allocInfo ? "排队等卡中" : "申请 GPU 中";
+          $("kpiIdle").textContent = allocInfo
+            ? `第 ${allocInfo.attempt} 次尝试 · 已等 ${allocInfo.elapsed} · 0 CU`
+            : "正在向 Colab 申请 G4 实例（尚未计费）";
+        } else {
+          $("kpiActivity").textContent = "加载模型中";
+          $("kpiIdle").textContent = stageZh;
+        }
       } else if (base === "stopping") {
-        $("kpiActivity").textContent = "正在停止";
-        $("kpiIdle").textContent = "正在释放 VM 与记录账单...";
+        $("kpiActivity").textContent = "正在关闭";
+        $("kpiIdle").textContent = "正在释放 Colab 实例并核对账单...";
       } else {
-        $("kpiActivity").textContent = "已关闭";
-        $("kpiIdle").textContent = "发送请求或点击「启动 G4」开机";
+        $("kpiActivity").textContent = "未开机";
+        $("kpiIdle").textContent = "关机状态 0 计费 · 点击右上角启动 G4";
       }
 
       $("kpiSessionCu").textContent = st.cu != null ? `${st.cu.toFixed(2)} CU` : "0.00 CU";
-      $("kpiRan").textContent = st.ran != null ? `已运行 ${mmss(st.ran)} · Basalt ${st.basalt_ref || ""}` : "关机状态 0 CU 计费";
+      if (base === "ready") {
+        $("kpiRan").textContent = `已运行 ${mmss(st.ran)} · Basalt ${st.basalt_ref || ""}`;
+      } else if (base === "starting" && !preAlloc) {
+        $("kpiRan").textContent = st.ran != null ? `GPU 已分配 ${mmss(st.ran)} · 正在加载模型` : "GPU 已分配 · 正在加载模型";
+      } else if (base === "starting") {
+        $("kpiRan").textContent = "尚未分到 GPU，暂未开始计费";
+      } else if (base === "stopping") {
+        $("kpiRan").textContent = "正在停止并结算本次会话...";
+      } else {
+        $("kpiRan").textContent = "当前未运行，不产生任何费用";
+      }
 
-      const steps = st.steps || [];
+      // Boot Progress Card (native <progress>: indeterminate while awaiting GPU, determinate once steps start)
       const details = $("bootDetails");
       if (base === "starting" || (steps.length > 0 && base !== "off")) {
-        const pct = base === "ready" ? 100 : Math.min(95, Math.max(8, Math.round((steps.length / 8) * 100)));
         const lastStep = steps[steps.length - 1];
-        $("bootTitle").textContent = base === "ready" ? "G4 启动已完成" : "G4 启动进度";
-        $("bootStageText").textContent = base === "starting"
-          ? (st.stage || "正在引导启动...")
-          : `共 ${steps.length} 个阶段 · 耗时 ${lastStep ? mmss(lastStep.elapsed_s) : "—"}（点击展开明细）`;
-        $("bootPct").textContent = `${pct}%`;
-        $("bootPct").style.color = base === "ready" ? "var(--success)" : "var(--primary)";
         const bar = $("bootBar");
-        bar.style.width = `${pct}%`;
-        bar.classList.toggle("done", base === "ready");
+        const billingPill = $("bootBillingPill");
+        const retryAlert = $("bootRetryAlert");
+        const stepsEmpty = $("bootStepsEmpty");
+
+        if (base === "ready") {
+          $("bootTitle").textContent = "G4 已就绪";
+          billingPill.textContent = "计费运行中";
+          billingPill.className = "boot-pill billing";
+          $("bootStageText").textContent = `共完成 ${steps.length} 个阶段 · 启动耗时 ${lastStep ? mmss(lastStep.elapsed_s) : "—"}（点击展开明细）`;
+          $("bootPct").textContent = "100%";
+          $("bootPct").style.color = "var(--success)";
+          bar.value = 100;
+          bar.className = "boot-progress done";
+          $("bootSubHint").textContent = "模型推理服务已开放，可直接从 DSH 或客户端发起对话。";
+          retryAlert.classList.add("hidden");
+          stepsEmpty.classList.add("hidden");
+        } else if (preAlloc) {
+          const failedCount = allocInfo ? Math.max(0, allocInfo.attempt - 1) : 0;
+          $("bootTitle").textContent = allocInfo ? "正在排队申请 G4 GPU" : "正在申请 G4 GPU";
+          billingPill.textContent = "尚未计费 · 0 CU";
+          billingPill.className = "boot-pill free";
+          $("bootStageText").textContent = stageZh;
+          const warnTone = failedCount >= 2;
+          $("bootPct").textContent = allocInfo ? `第 ${allocInfo.attempt} 次申请` : "等待分配";
+          $("bootPct").style.color = warnTone ? "var(--warn)" : "var(--primary)";
+          bar.removeAttribute("value"); // Native indeterminate progress bar (no fake 8%!)
+          bar.className = warnTone ? "boot-progress warn" : "boot-progress";
+          $("bootSubHint").textContent = allocInfo
+            ? `已等待 ${allocInfo.elapsed}${allocInfo.cap ? " / 上限 " + allocInfo.cap : ""} · ${allocInfo.retryIn} 秒后再次向 Colab 申请`
+            : "正在向 Google Colab 请求分配 G4 实例，分配成功后将自动进入下载与加载阶段。";
+
+          if (allocInfo && failedCount >= 2) {
+            const severe = failedCount >= 5;
+            retryAlert.classList.remove("hidden");
+            retryAlert.classList.toggle("severe", severe);
+            const rTitle = severe
+              ? `连续 ${failedCount} 次未分到 G4，建议暂停重试或检查原因`
+              : `已连续 ${failedCount} 次未分到 G4 GPU`;
+            const rDesc = severe
+              ? "当前出口地区 G4 资源池可能缺货/拥挤，或 Colab 账号尚未在浏览器确认条款（日志常见 HTTP 503）。长时间高频重试可能触发 Colab 限流，建议先取消排队并查看日志。"
+              : "Colab 暂未返回可用 G4（常见 HTTP 503 缺货或排队拥挤）。目前仍为 0 CU 消耗，可随时点击右侧查看日志或取消排队。";
+            if ($("bootRetryTitle").textContent !== rTitle) $("bootRetryTitle").textContent = rTitle;
+            if ($("bootRetryDesc").textContent !== rDesc) $("bootRetryDesc").textContent = rDesc;
+          } else {
+            retryAlert.classList.add("hidden");
+          }
+          stepsEmpty.classList.remove("hidden");
+        } else {
+          const expectedSteps = st.uncensor === "original" ? 10 : 12;
+          const pct = Math.min(95, Math.max(10, Math.round((Math.max(1, steps.length) / expectedSteps) * 100)));
+          $("bootTitle").textContent = "正在加载模型与初始化引擎";
+          billingPill.textContent = hasAllocated ? "已分配 GPU · 计费中" : "初始化中";
+          billingPill.className = hasAllocated ? "boot-pill billing" : "boot-pill";
+          $("bootStageText").textContent = stageZh;
+          $("bootPct").textContent = steps.length > 0 ? `${pct}% · 第 ${steps.length} 步` : "已分配 GPU";
+          $("bootPct").style.color = "var(--primary)";
+          bar.value = pct;
+          bar.className = "boot-progress";
+          const sc = findScenarioMeta(st.quant);
+          $("bootSubHint").textContent = sc
+            ? `当前预设「${sc.title} · ${sc.code}」预计总开机耗时 ${sc.eta}，请耐心等待。`
+            : "正在下载权重与准备 Basalt 引擎，完成后会自动切换为运行中。";
+          retryAlert.classList.add("hidden");
+          stepsEmpty.classList.add("hidden");
+        }
+
         if (prevBase !== base) details.open = base === "starting";
         $("bootSteps").innerHTML = steps.map((x) => {
           const zh = STEP_LABELS[x.key] || x.label;
@@ -2324,9 +2800,9 @@
     }
 
     /* ----- Lifecycle Streaming Actions ----- */
-    async function streamControl(path, body) {
-      const r = await api(path, { method: "POST", body: JSON.stringify(body) });
-      if (!r.ok) return { ok: false, kind: "FAILED", rest: "HTTP " + r.status };
+    async function streamControl(path, body, signal) {
+      const r = await api(path, { method: "POST", body: JSON.stringify(body), signal });
+      if (!r.ok) return { ok: false, kind: "HTTP_ERROR", status: r.status, rest: "HTTP " + r.status };
       const reader = r.body.getReader();
       const dec = new TextDecoder();
       let buf = "", kind = "", rest = "";
@@ -2345,45 +2821,273 @@
           if (k === "READY" || k === "FAILED" || k === "STOPPED" || k === "STILL") { kind = k; rest = v; }
         }
       }
-      return { ok: kind === "READY" || kind === "STOPPED", kind, rest };
+      return { ok: kind === "READY" || kind === "STOPPED", kind, status: r.status, rest };
     }
 
-    async function runGpuAction(kind) {
-      const activeReq = (state.status && state.status.active) || 0;
-      if (kind === "stop" || (kind === "restart" && activeReq > 0)) {
-        const title = kind === "stop" ? "确认停止运行中的 G4？" : "确认重启运行中的 G4？";
-        const desc = activeReq > 0
-          ? `当前仍有 ${activeReq} 个推理请求正在处理，继续操作会中断正在生成的响应。`
-          : "停止后将释放 Colab G4 实例并结算本次 CU，下次启动需要重新下载与加载权重。";
-        const ok = await askConfirm(title, desc, kind === "stop" ? "确认停止" : "确认重启", true);
-        if (!ok) return null;
+    async function fetchFreshStatus() {
+      try {
+        const r = await api("/_control/status");
+        const parsed = await readJsonSafe(r);
+        if (parsed.ok && parsed.data) {
+          renderStatus(parsed.data);
+          return parsed.data;
+        }
+      } catch (_) {}
+      return null;
+    }
+
+    function describeLaunchTarget() {
+      const cfg = state.savedConfig || state.draftConfig;
+      const quant = cfg?.basalt?.quant || state.status?.quant || "ud-iq1_m";
+      const sc = findScenarioMeta(quant);
+      const presetLabel = sc ? `${sc.title}（${sc.code}）` : quant;
+      const eta = sc ? sc.eta : "约 2–18 分钟";
+      const uncEffective = cfg
+        ? (Boolean(cfg.basalt?.uncensor) && Number(cfg.basalt?.uncensor_scale ?? 1) > 0)
+        : (state.status?.uncensor !== "original");
+      const uncLabel = uncEffective ? "无审查" : "原版 (Stock)";
+      const idleMin = cfg?.colab?.idle_min ?? state.status?.idle_stop_min ?? 30;
+      const waitMin = Number(cfg?.colab?.wait_gpu_min ?? state.status?.wait_gpu_min ?? 120);
+      const waitCapLabel = waitMin > 0 ? `${waitMin} 分钟` : "无限制（需手动取消）";
+      return { presetLabel, eta, uncLabel, idleMin, waitCapLabel };
+    }
+
+    async function handleDetachedStream(kind, fallbackErr, wasPendingStop = false) {
+      const fresh = await fetchFreshStatus();
+      if (!fresh) {
+        toast("实时推送流已断开且暂未连上状态接口，请稍后刷新查看最新状态", "info", 5000);
+        return { ok: false, kind: "DETACHED", rest: fallbackErr };
       }
-      state.busyAction = true;
+      const fBase = fresh.state && fresh.state.startsWith("ready") ? "ready" : (fresh.state || "off");
+      if (kind === "stop") {
+        if (fBase === "off") {
+          const billed = fresh.last_stop && Number(fresh.last_stop.cu) > 0;
+          toast(
+            billed
+              ? `G4 已安全停止（本次约 ${Number(fresh.last_stop.cu).toFixed(2)} CU）`
+              : (wasPendingStop ? "已取消启动，当前 0 计费" : "G4 已安全停止，当前 0 计费"),
+            "ok",
+            4500
+          );
+          return { ok: true, kind: "STOPPED", rest: "" };
+        }
+        if (fBase === "stopping") {
+          toast("实时连接已中断，但后台仍在安全停止 G4，请观察状态栏", "info", 4800);
+          return { ok: false, kind: "DETACHED", rest: fallbackErr };
+        }
+        toast(`停止请求未确认完成（${fallbackErr || "连接中断"}），请观察状态栏`, "warn", 5500);
+        return { ok: false, kind: "DETACHED", rest: fallbackErr };
+      }
+      if (fBase === "starting") {
+        toast("实时流连接已中断，但 G4 仍在后台继续启动，请观察上方进度条", "info", 4800);
+        return { ok: false, kind: "DETACHED", rest: fallbackErr };
+      }
+      if (fBase === "ready") {
+        toast("G4 已就绪", "ok", 4000);
+        return { ok: true, kind: "READY", rest: "" };
+      }
+      if (fBase === "stopping") {
+        toast("本次启动已中止，正在释放资源并核对账单", "info", 4200);
+        return { ok: false, kind: "STOPPING", rest: fallbackErr };
+      }
+      const validStop = fresh.last_stop?.reason === "start failed" ? fresh.last_stop : null;
+      const info = formatErrorZh(fresh.last_error || fallbackErr || "连接中断", validStop);
+      const tone = info?.tone === "info" ? "info" : info?.tone === "warn" ? "warn" : "err";
+      toast(info ? info.summary : "启动未完成，请查看日志", tone, 5500);
+      return { ok: false, kind: "FAILED", rest: fresh.last_error || fallbackErr };
+    }
+
+    let controlSeq = 0;
+    async function runGpuAction(kind, { skipUnsavedCheck = false } = {}) {
+      const readSnap = () => {
+        const s = state.status || {};
+        const b = s.state && s.state.startsWith("ready") ? "ready" : (s.state || "off");
+        return { st: s, base: b, activeReq: Number(s.active) || 0, hasAllocated: !isPreAlloc(s) };
+      };
+      let snap = readSnap();
+      let wasPendingAtStop = false;
+
+      if (kind === "start" || kind === "restart") {
+        if (state.savingConfig || state.controlAction !== null) return null;
+        if (!skipUnsavedCheck && state.savedConfig && state.draftConfig) {
+          const dirty = getDirtySummary();
+          if (dirty.hasInvalid) {
+            toast("当前表单存在标红的非法参数，请先修正或还原改动后再操作", "err", 4500);
+            focusFirstInvalidField();
+            return null;
+          }
+          if (dirty.hasChanges) {
+            const target = describeLaunchTarget();
+            const okOld = await askConfirm(
+              "存在未保存的配置改动",
+              `你修改了 ${dirty.total} 项配置但尚未保存。如果继续，将会按服务器已保存的旧配置（${target.presetLabel} · ${target.uncLabel}）${kind === "restart" ? "重启" : "启动"}。建议点「返回先保存」，再使用下方的「保存并${kind === "restart" ? "重启" : "启动"} G4」。`,
+              kind === "restart" ? "按旧配置重启" : "按旧配置启动",
+              false,
+              "返回先保存"
+            );
+            if (!okOld) return null;
+          }
+        }
+        const target = describeLaunchTarget();
+        const waitGpu = $("topWaitGpu").checked;
+        const waitHint = waitGpu
+          ? `已开启「无卡时排队」（无空闲卡时自动重试，上限 ${target.waitCapLabel}）。`
+          : "未开启排队（若当前无空闲卡将在尝试数次后自动停止）。";
+        if (kind === "start") {
+          const ok = await askConfirm(
+            "确认启动 Colab G4？",
+            `将按「${target.presetLabel} · ${target.uncLabel}」开机（预计耗时 ${target.eta}；分到 GPU 后按约 8.9 CU/小时 计费，空闲 ${target.idleMin} 分钟自动关机）。${waitHint}`,
+            "确认启动 G4",
+            false,
+            "暂不启动"
+          );
+          if (!ok) return null;
+        } else {
+          const activeWarn = snap.activeReq > 0 ? `当前仍有 ${snap.activeReq} 个推理请求正在处理，重启会立即中断生成！` : "";
+          const ok = await askConfirm(
+            "确认重启运行中的 G4？",
+            `${activeWarn}重启将释放当前实例并按「${target.presetLabel} · ${target.uncLabel}」重新开机（预计耗时 ${target.eta}）。${waitHint}`,
+            "确认重启 G4",
+            true,
+            "取消"
+          );
+          if (!ok) return null;
+        }
+        // Re-check fresh state after async confirmation dialog
+        const post = readSnap();
+        if (state.savingConfig || state.controlAction !== null) return null;
+        if ((kind === "start" && post.base !== "off") || (kind === "restart" && post.base !== "ready")) {
+          toast("G4 状态刚刚已变化，已跳过本次操作，请查看最新状态", "info", 3500);
+          return null;
+        }
+      } else if (kind === "stop") {
+        if (state.controlAction === "stop" || snap.base === "stopping") return null;
+        const askedAsFreeCancel = snap.base === "starting" && !snap.hasAllocated;
+        let title, desc, okLabel, isDanger, cancelLabel;
+        if (askedAsFreeCancel) {
+          title = "取消本次 G4 启动？";
+          desc = "目前尚未分到 Colab G4 实例，取消后会立即停止后台重试，本次 0 CU 消耗。";
+          okLabel = "确认取消";
+          isDanger = false;
+          cancelLabel = "继续等待";
+        } else if (snap.base === "starting" && snap.hasAllocated) {
+          title = "中止正在加载的 G4？";
+          desc = `Colab G4 实例已分配（已运行 ${mmss(snap.st.ran)}），中止后将立即释放实例并结算已用 CU，下次启动需要重新下载与加载模型。`;
+          okLabel = "确认中止";
+          isDanger = true;
+          cancelLabel = "继续启动";
+        } else {
+          title = "确认停止运行中的 G4？";
+          desc = snap.activeReq > 0
+            ? `当前仍有 ${snap.activeReq} 个推理请求正在处理，继续停止会中断正在生成的响应并释放 G4 实例。`
+            : `停止后将释放 Colab G4 实例并结算本次 CU（当前约 ${Number(snap.st.cu || 0).toFixed(2)} CU），下次启动需重新加载权重。`;
+          okLabel = "确认停止 G4";
+          isDanger = true;
+          cancelLabel = "取消";
+        }
+        const ok = await askConfirm(title, desc, okLabel, isDanger, cancelLabel);
+        if (!ok) return null;
+
+        // Fetch fresh status when confirming a 0-CU cancel so SSE lag never skips the billed-stop re-prompt
+        if (askedAsFreeCancel && state.apiKey) await fetchFreshStatus();
+        const post = readSnap();
+        if (state.controlAction === "stop" || post.base === "stopping") return null;
+        if (post.base === "off") {
+          toast("G4 当前已是关闭状态，无需重复停止", "info", 3000);
+          return null;
+        }
+        if (askedAsFreeCancel && (post.hasAllocated || post.base === "ready")) {
+          const okBilled = await askConfirm(
+            "G4 刚刚已分配到 GPU，确认立即停止？",
+            `在确认期间 Colab 已分到 G4 实例${post.base === "ready" ? "且已就绪" : ""}，现在停止将释放实例并结算已用 CU。`,
+            "仍然停止 G4",
+            true,
+            "保留运行"
+          );
+          if (!okBilled) return null;
+        }
+        const finalSnap = readSnap();
+        if (finalSnap.base === "off" || finalSnap.base === "stopping" || state.controlAction === "stop") return null;
+        wasPendingAtStop = finalSnap.base === "starting" && !finalSnap.hasAllocated;
+
+        // Abort any in-flight start/restart stream cleanly before issuing /_control/down
+        if (state.controlAbort) {
+          state.controlAbort.abort();
+          state.controlAbort = null;
+        }
+      }
+
+      const mySeq = ++controlSeq;
+      const abortCtrl = new AbortController();
+      state.controlAction = kind;
+      state.controlAbort = abortCtrl;
       if (state.status) renderStatus(state.status);
       try {
         const wait_gpu = $("topWaitGpu").checked;
         let res;
-        if (kind === "start") {
-          toast("已发送启动 G4 请求，请观察启动进度条", "info", 3500);
-          res = await streamControl("/_control/up", { wait_gpu });
-          toast(res.ok ? `G4 已就绪（耗时 ${mmss(Number(res.rest || 0))}）` : `启动失败：${res.rest || res.kind}`, res.ok ? "ok" : "err");
-        } else if (kind === "restart") {
-          toast("正在重启 G4 以应用新配置...", "warn", 3500);
-          res = await streamControl("/_control/restart", { wait_gpu });
-          toast(res.ok ? `G4 重启完成（耗时 ${mmss(Number(res.rest || 0))}）` : `重启失败：${res.rest || res.kind}`, res.ok ? "ok" : "err");
+        if (kind === "start" || kind === "restart") {
+          const isRestart = kind === "restart";
+          state.dismissedErrorKey = null;
+          toast(
+            isRestart ? "正在重启 G4 以应用配置，请观察进度条" : "已提交启动请求，正在向 Colab 申请 G4...",
+            isRestart ? "warn" : "info",
+            3600
+          );
+          res = await streamControl(isRestart ? "/_control/restart" : "/_control/up", { wait_gpu }, abortCtrl.signal);
+          if (abortCtrl.signal.aborted || mySeq !== controlSeq) return null;
+          const maybeProxyDrop = !res.kind || (res.kind === "HTTP_ERROR" && Number(res.status) >= 500);
+          if (res.ok) {
+            toast(`${isRestart ? "G4 重启完成" : "G4 已就绪"}（耗时 ${mmss(Number(res.rest || 0))}）`, "ok", 4500);
+          } else if (maybeProxyDrop) {
+            return await handleDetachedStream(kind, res.rest || "连接中断");
+          } else if (/start cancelled/i.test(res.rest)) {
+            const fresh = await fetchFreshStatus();
+            if (!fresh || fresh.state === "stopping") {
+              toast("本次启动已中止，正在释放资源并核对账单", "info", 4000);
+            } else {
+              const validStop = fresh.state === "off" && fresh.last_stop?.reason === "start failed" ? fresh.last_stop : null;
+              const info = formatErrorZh(res.rest, validStop);
+              toast(info ? info.summary : "本次 G4 启动已中止", info?.tone === "info" ? "info" : "warn", 4200);
+            }
+          } else {
+            const info = formatErrorZh(res.rest || res.kind, null);
+            const tone = info?.tone === "info" ? "info" : info?.tone === "warn" ? "warn" : "err";
+            toast(info ? info.summary : `${isRestart ? "重启" : "启动"}失败：${res.rest || res.kind}`, tone, 6500);
+          }
         } else if (kind === "stop") {
-          toast("正在安全停止 G4 并结算账单...", "info", 3500);
-          res = await streamControl("/_control/down", { exit: false });
-          toast(res.ok ? "G4 已安全停止" : `停止异常：${res.rest || res.kind}`, res.ok ? "ok" : "err");
+          toast(wasPendingAtStop ? "正在取消排队并停止后台重试..." : "正在安全停止 G4 并结算账单...", "info", 3500);
+          res = await streamControl("/_control/down", { exit: false }, abortCtrl.signal);
+          if (abortCtrl.signal.aborted || mySeq !== controlSeq) return null;
+          const maybeProxyDrop = !res.kind || (res.kind === "HTTP_ERROR" && Number(res.status) >= 500);
+          if (res.ok) {
+            const fresh = await fetchFreshStatus();
+            const billed = fresh?.state === "off" && fresh.last_stop && Number(fresh.last_stop.cu) > 0;
+            if (billed) {
+              toast(`G4 已安全停止（本次约 ${Number(fresh.last_stop.cu).toFixed(2)} CU）`, "ok", 4500);
+            } else {
+              toast(wasPendingAtStop ? "已取消启动，当前 0 计费" : "G4 已安全停止，当前 0 计费", "ok", 4000);
+            }
+          } else if (maybeProxyDrop) {
+            return await handleDetachedStream("stop", res.rest || "连接中断", wasPendingAtStop);
+          } else {
+            toast(`停止异常：${res.rest || res.kind}`, "err", 5500);
+          }
         }
         return res;
       } catch (e) {
-        toast("控制请求失败：" + e.message, "err");
-        return { ok: false, kind: "ERROR", rest: e.message };
+        if (abortCtrl.signal.aborted || e.name === "AbortError" || mySeq !== controlSeq) return null;
+        if (e.message === "unauthorized") return null;
+        return await handleDetachedStream(kind, e.message, wasPendingAtStop);
       } finally {
-        state.busyAction = false;
-        if (state.status) renderStatus(state.status);
-        await Promise.all([loadClients(), loadUsage(), loadLogs()]);
+        if (mySeq === controlSeq) {
+          state.controlAction = null;
+          state.controlAbort = null;
+          if (state.apiKey) {
+            const fresh = await fetchFreshStatus();
+            if (!fresh && state.apiKey && state.status) renderStatus(state.status);
+            if (state.apiKey) await Promise.all([loadClients(), loadUsage(), loadLogs()]);
+          }
+        }
       }
     }
 
@@ -2439,18 +3143,63 @@
       return "";
     }
 
-    function updateDirtyIndicators() {
-      const hotSet = new Set(state.configMeta.hot_fields || DEFAULT_CONFIG_META.hot_fields);
-      const { hot, cold } = computeConfigDiff(state.savedConfig, state.draftConfig, hotSet);
-      const hasChanges = hot.length > 0 || cold.length > 0;
-      const running = state.lastBaseState === "ready";
+    function focusFirstInvalidField() {
+      const firstId = state.invalidFields.values().next().value;
+      if (!firstId) return;
+      if (firstId === "ovCustomUrl" && state.page !== "overview") setPage("overview");
+      else if (firstId !== "ovCustomUrl" && state.page !== "config") setPage("config");
+      const el = $(firstId);
+      if (el) {
+        el.focus({ preventScroll: false });
+        el.scrollIntoView?.({ block: "center" });
+      }
+    }
 
-      const hasInvalid = state.invalidFields.size > 0;
+    function validateCustomUrl(showError = true) {
+      const isCustom = state.draftConfig?.basalt?.quant === "custom";
+      const el = $("ovCustomUrl");
+      const errEl = $("ovCustomUrlErr");
+      if (!isCustom) {
+        setFieldValidity("ovCustomUrl", true);
+        el?.removeAttribute("aria-describedby");
+        errEl?.classList.add("hidden");
+        return true;
+      }
+      const val = String(state.draftConfig?.basalt?.pack_url || "").trim();
+      let valid = false;
+      if (val && !val.includes("'") && !/\s/.test(val)) {
+        try {
+          const u = new URL(val);
+          valid = (u.protocol === "http:" || u.protocol === "https:") && Boolean(u.hostname);
+        } catch (_) {
+          valid = false;
+        }
+      }
+      if (valid) {
+        setFieldValidity("ovCustomUrl", true);
+        el?.removeAttribute("aria-describedby");
+        errEl?.classList.add("hidden");
+        return true;
+      }
+      if (showError) {
+        setFieldValidity("ovCustomUrl", false);
+        el?.setAttribute("aria-describedby", "ovCustomUrlErr");
+        errEl?.classList.remove("hidden");
+      }
+      return false;
+    }
+
+    function updateDirtyIndicators() {
+      const { hot, cold, hasChanges, hasInvalid } = getDirtySummary();
+      const base = state.lastBaseState || "off";
+      const running = base === "ready";
+      const busyStartStop = state.controlAction !== null || base === "starting" || base === "stopping";
+
       let text = "当前配置已与服务器同步";
       let cls = "clean-note";
       if (hasInvalid) {
         cls = "dirty-note";
-        text = `存在 ${state.invalidFields.size} 项超出合法范围的数值输入，请修正后再保存`;
+        text = `存在 ${state.invalidFields.size} 项格式或范围错误的参数，请修正后再保存`;
       } else if (hasChanges) {
         cls = "dirty-note";
         if (cold.length > 0 && running) {
@@ -2470,12 +3219,19 @@
       }
       for (const id of ["btnOvSave", "btnCfgSave"]) {
         const btn = $(id);
-        if (btn) btn.disabled = !hasChanges || hasInvalid || state.busyAction;
+        if (btn) btn.disabled = !hasChanges || hasInvalid || state.savingConfig;
       }
-      const base = state.lastBaseState || "off";
+      const applyBtnCls = running ? "btn btn-warn btn-sm" : "btn btn-soft-primary btn-sm";
+      const applyLabel = running
+        ? (hasChanges ? "保存并重启 G4" : "重启 G4")
+        : (hasChanges ? "保存并启动 G4" : "启动 G4");
       for (const id of ["btnOvSaveApply", "btnCfgSaveRestart"]) {
         const btn = $(id);
-        if (btn) btn.disabled = hasInvalid || !state.draftConfig || state.busyAction || base === "starting" || base === "stopping";
+        if (btn) {
+          btn.textContent = applyLabel;
+          btn.className = applyBtnCls;
+          btn.disabled = hasInvalid || !state.draftConfig || state.savingConfig || busyStartStop;
+        }
       }
     }
 
@@ -2491,6 +3247,8 @@
       for (const fid of state.invalidFields) {
         $(fid)?.removeAttribute("aria-invalid");
       }
+      $("ovCustomUrl")?.removeAttribute("aria-describedby");
+      $("ovCustomUrlErr")?.classList.add("hidden");
       state.invalidFields.clear();
 
       // Overview controls
@@ -2512,10 +3270,6 @@
       $("ovExtraQuant").value = isExtra ? b.quant : "";
       $("ovCustomUrlWrap").classList.toggle("hidden", b.quant !== "custom");
       $("ovCustomUrl").value = b.pack_url || "";
-
-      // Topbar wait_gpu mirrors colab.wait_gpu
-      $("topWaitGpu").disabled = false;
-      $("topWaitGpu").checked = Boolean(c.wait_gpu);
 
       // Visual Config Form
       syncProfileRadios();
@@ -2552,22 +3306,30 @@
       $("fMaxHours").value = c.max_hours ?? 6;
       $("fMinBal").value = c.min_balance ?? 5;
       $("fWaitGpuMin").value = c.wait_gpu_min ?? 120;
+      $("fWaitGpu").checked = Boolean(c.wait_gpu);
       $("fOrphanBoot").value = c.orphan_boot_s ?? 30;
       $("fStrictModel").checked = Boolean(p.strict_model);
 
+      updateTopWaitTooltip();
       updateDirtyIndicators();
     }
 
-    function applySavedConfigResponse(d) {
+    function applySavedConfigResponse(d, { syncTopWait = false } = {}) {
       if (d.meta) state.configMeta = d.meta;
       state.savedConfig = clone(d.config);
       state.draftConfig = clone(d.config);
       state.rawToml = d.toml || "";
       $("rawTomlText").value = state.rawToml;
+      if (syncTopWait || !state.waitGpuTouched) {
+        $("topWaitGpu").checked = Boolean(d.config?.colab?.wait_gpu);
+        state.waitGpuTouched = false;
+      }
+      const base = state.lastBaseState || "off";
+      $("topWaitGpu").disabled = base === "starting" || base === "stopping" || state.controlAction !== null;
       syncFormFromDraft();
     }
 
-    async function loadConfig({ showError = false } = {}) {
+    async function loadConfig({ showError = false, syncTopWait = false } = {}) {
       try {
         const r = await api("/_control/config");
         const parsed = await readJsonSafe(r);
@@ -2575,7 +3337,7 @@
         const d = parsed.data;
         state.configPath = d.path || "";
         if (state.configPath) $("cfgPathHint").textContent = `配置文件路径：${state.configPath}`;
-        applySavedConfigResponse(d);
+        applySavedConfigResponse(d, { syncTopWait });
         return true;
       } catch (e) {
         if (showError && e.message !== "unauthorized") toast("读取配置失败：" + e.message, "err", 5000);
@@ -2584,12 +3346,22 @@
     }
 
     async function saveDraftConfig(afterAction) {
-      if (!state.draftConfig || state.busyAction) return;
+      if (!state.draftConfig || state.savingConfig) return;
+      validateCustomUrl(true);
       if (state.invalidFields.size > 0) {
-        toast("请先修正标红的超范围参数再保存", "err", 4000);
+        updateDirtyIndicators();
+        toast("请先修正标红的参数再继续", "err", 4200);
+        focusFirstInvalidField();
         return;
       }
-      state.busyAction = true;
+      const dirty = getDirtySummary();
+      if (afterAction === "apply" && !dirty.hasChanges) {
+        if (state.lastBaseState === "ready") await runGpuAction("restart", { skipUnsavedCheck: true });
+        else if (state.lastBaseState === "off") await runGpuAction("start", { skipUnsavedCheck: true });
+        else toast("G4 当前正在切换状态，请稍后再操作。", "warn", 4000);
+        return;
+      }
+      state.savingConfig = true;
       if (state.status) renderStatus(state.status);
       updateDirtyIndicators();
       let shouldRunAction = null;
@@ -2604,7 +3376,8 @@
           return;
         }
         const d = parsed.data;
-        applySavedConfigResponse(d);
+        const waitChanged = (d.hot_changed || []).includes("colab.wait_gpu");
+        applySavedConfigResponse(d, { syncTopWait: waitChanged });
         await loadClients();
 
         if (afterAction === "apply") {
@@ -2621,18 +3394,16 @@
       } catch (e) {
         if (e.message !== "unauthorized") toast("保存失败：" + e.message, "err", 6000);
       } finally {
-        state.busyAction = false;
-        if (state.status) renderStatus(state.status);
-        updateDirtyIndicators();
+        state.savingConfig = false;
+        if (state.apiKey && state.status) renderStatus(state.status);
+        else if (state.apiKey) updateDirtyIndicators();
       }
-      if (shouldRunAction) await runGpuAction(shouldRunAction);
+      if (shouldRunAction) await runGpuAction(shouldRunAction, { skipUnsavedCheck: true });
     }
 
     async function saveRawToml() {
-      if (state.busyAction) return;
-      const hotSet = new Set(state.configMeta.hot_fields || DEFAULT_CONFIG_META.hot_fields);
-      const { hot, cold } = computeConfigDiff(state.savedConfig, state.draftConfig, hotSet);
-      if (hot.length > 0 || cold.length > 0 || state.invalidFields.size > 0) {
+      if (state.savingConfig) return;
+      if (hasUnsavedChanges()) {
         const ok = await askConfirm(
           "覆盖未保存的表单改动？",
           "上方可视化表单存在尚未保存的改动，直接保存原始 TOML 将覆盖这些改动。",
@@ -2641,7 +3412,7 @@
         );
         if (!ok) return;
       }
-      state.busyAction = true;
+      state.savingConfig = true;
       $("btnSaveRawToml").disabled = true;
       updateDirtyIndicators();
       try {
@@ -2655,13 +3426,14 @@
           return;
         }
         const d = parsed.data;
-        applySavedConfigResponse(d);
+        const waitChanged = (d.hot_changed || []).includes("colab.wait_gpu");
+        applySavedConfigResponse(d, { syncTopWait: waitChanged });
         await loadClients();
         toast(d.restart_required ? "原始 TOML 已保存（含需重启 G4 的配置项）" : "原始 TOML 已保存并同步到表单", d.restart_required ? "warn" : "ok");
       } catch (e) {
         if (e.message !== "unauthorized") toast("保存失败：" + e.message, "err");
       } finally {
-        state.busyAction = false;
+        state.savingConfig = false;
         $("btnSaveRawToml").disabled = false;
         updateDirtyIndicators();
       }
@@ -2952,7 +3724,7 @@
                 <td data-label="启动时间" class="mono tabular">${esc((e.started_at || "").replace("T", " ").slice(0, 16))}</td>
                 <td data-label="运行时长" class="tabular">${mmss(e.ran_s)}</td>
                 <td data-label="估算 CU" class="tabular" style="font-weight:600;color:var(--text);">${Number(e.cu_est || 0).toFixed(2)}</td>
-                <td data-label="停止原因">${esc(e.reason || "—")}</td>
+                <td data-label="停止原因">${esc(formatStopReasonZh(e.reason))}</td>
                 <td data-label="服务请求数" class="tabular">${e.served || 0}</td>
               </tr>
             `).join("")
@@ -3001,7 +3773,17 @@
       await verifyAndBoot();
     });
 
-    const switchToOriginal = () => {
+    const switchToOriginal = async () => {
+      if (hasUnsavedChanges({ includeRawToml: true })) {
+        const ok = await askConfirm(
+          "切回原版控制台？",
+          "当前页面存在尚未保存的配置改动，切回原版控制台后这些未保存修改将会丢失。",
+          "放弃改动并切换",
+          true
+        );
+        if (!ok) return;
+      }
+      state.skipBeforeUnload = true;
       safeStorageSet(sessionStorage, BYPASS_KEY, "1");
       location.reload();
     };
@@ -3009,9 +3791,7 @@
     $("btnSwitchOrig").addEventListener("click", switchToOriginal);
     $("btnTheme").addEventListener("click", toggleTheme);
     $("btnLogout").addEventListener("click", async () => {
-      const hotSet = new Set(state.configMeta.hot_fields || DEFAULT_CONFIG_META.hot_fields);
-      const { hot, cold } = computeConfigDiff(state.savedConfig, state.draftConfig, hotSet);
-      if (hot.length > 0 || cold.length > 0 || state.invalidFields.size > 0) {
+      if (hasUnsavedChanges({ includeRawToml: true })) {
         const ok = await askConfirm(
           "退出登录？",
           "当前页面有尚未保存的配置改动，退出登录后这些未保存的修改将会丢失。",
@@ -3023,14 +3803,34 @@
       logout();
     });
 
+    window.addEventListener("beforeunload", (e) => {
+      if (!state.skipBeforeUnload && hasUnsavedChanges({ includeRawToml: true })) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    });
+
+    $("btnErrLogs").addEventListener("click", () => openLogsView({ filterWarn: true }));
+    $("btnErrDismiss").addEventListener("click", () => {
+      state.dismissedErrorKey = state.status?.last_error || null;
+      $("errBanner").classList.add("hidden");
+    });
+    $("btnBootLogs").addEventListener("click", () => openLogsView({ filterWarn: false }));
+    $("btnBootAlertLogs").addEventListener("click", () => openLogsView({ filterWarn: true }));
+    $("btnBootAlertCancel").addEventListener("click", () => runGpuAction("stop"));
+
     $("btnStartG4").addEventListener("click", () => runGpuAction("start"));
     $("btnRestartG4").addEventListener("click", () => runGpuAction("restart"));
     $("btnStopG4").addEventListener("click", () => runGpuAction("stop"));
 
     $("topWaitGpu").addEventListener("change", (e) => {
-      if (state.draftConfig) {
-        state.draftConfig.colab.wait_gpu = e.target.checked;
-        updateDirtyIndicators();
+      state.waitGpuTouched = true;
+      const capMin = Number(state.draftConfig?.colab?.wait_gpu_min ?? state.savedConfig?.colab?.wait_gpu_min ?? state.status?.wait_gpu_min ?? 120);
+      const capLabel = capMin > 0 ? `上限 ${capMin} 分钟` : "无时间上限，请留意手动取消";
+      if (e.target.checked) {
+        toast(`已为本次启动开启「无卡时排队」（${capLabel}；若反复 503 可随时取消）`, "info", 4200);
+      } else {
+        toast("已关闭本次启动的「无卡时排队」（若无空闲卡将在重试数次后自动停止）", "info", 3500);
       }
     });
 
@@ -3082,11 +3882,17 @@
     $("ovCustomUrl").addEventListener("input", (e) => {
       if (!state.draftConfig) return;
       state.draftConfig.basalt.pack_url = e.target.value.trim();
+      validateCustomUrl(state.invalidFields.has("ovCustomUrl"));
+      updateDirtyIndicators();
+    });
+    $("ovCustomUrl").addEventListener("blur", () => {
+      if (!state.draftConfig || state.draftConfig.basalt.quant !== "custom") return;
+      validateCustomUrl(true);
       updateDirtyIndicators();
     });
 
     $("btnReloadOverview").addEventListener("click", async () => {
-      const ok = await loadConfig({ showError: true });
+      const ok = await loadConfig({ showError: true, syncTopWait: true });
       if (ok) toast("已重新同步服务器配置", "info", 2200);
     });
     const discardDraft = () => {
@@ -3231,7 +4037,8 @@
     bindNumField("fIdleMin", { min: 0.01, max: 120, setter: (n) => { state.draftConfig.colab.idle_min = n; } });
     bindNumField("fMaxHours", { min: 0.001, max: 24, setter: (n) => { state.draftConfig.colab.max_hours = n; } });
     bindNumField("fMinBal", { min: 0, max: 100000, setter: (n) => { state.draftConfig.colab.min_balance = n; } });
-    bindNumField("fWaitGpuMin", { min: 0, max: 1440, setter: (n) => { state.draftConfig.colab.wait_gpu_min = n; } });
+    bindNumField("fWaitGpuMin", { min: 0, max: 1440, setter: (n) => { state.draftConfig.colab.wait_gpu_min = n; updateTopWaitTooltip(); } });
+    bindField("fWaitGpu", (el) => { state.draftConfig.colab.wait_gpu = el.checked; });
     bindNumField("fOrphanBoot", { min: 0.5, max: 600, setter: (n) => { state.draftConfig.colab.orphan_boot_s = n; } });
     bindField("fStrictModel", (el) => { state.draftConfig.proxy.strict_model = el.checked; });
 
