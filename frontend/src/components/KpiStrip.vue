@@ -4,9 +4,21 @@ import { baseState, currentG4Rate, store } from "../composables/useConsoleStore"
 import { t } from "../i18n";
 import { formatAllocBackend, formatStage, isPreAlloc, mmss, parseAllocStage } from "../utils/format";
 
+const isLiveSpeed = computed(() => {
+  const b = store.status?.basalt;
+  return Boolean(baseState.value === "ready" && b?.busy && b.live_tok_s != null);
+});
+
+const speedLabel = computed(() => {
+  const b = store.status?.basalt;
+  if (isLiveSpeed.value) return t("kpi.throughputLive");
+  if (baseState.value === "ready" && b?.last_tok_s != null) return t("kpi.throughputLast");
+  return t("kpi.throughput");
+});
+
 const speedText = computed(() => {
   const b = store.status?.basalt;
-  const spd = b?.busy && b.live_tok_s != null ? b.live_tok_s : b?.last_tok_s;
+  const spd = isLiveSpeed.value ? b?.live_tok_s : b?.last_tok_s;
   return spd != null ? `${spd.toFixed(1)} tok/s` : "—";
 });
 
@@ -15,6 +27,9 @@ const hitText = computed(() => {
   if (baseState.value === "ready" && (b.hit_rate != null || b.pcie_share != null)) {
     const hit = b.hit_rate != null ? `${(b.hit_rate * 100).toFixed(1)}%` : "—";
     const pcie = b.pcie_share != null ? `${(b.pcie_share * 100).toFixed(1)}%` : "—";
+    if (isLiveSpeed.value && b.last_tok_s != null) {
+      return t("kpi.vramHitWithLast", { last: b.last_tok_s.toFixed(1), hit });
+    }
     return t("kpi.vramHit", { hit, pcie });
   }
   if (baseState.value === "ready") return t("kpi.readyNoReq");
@@ -25,13 +40,24 @@ const hitText = computed(() => {
 const activityInfo = computed(() => {
   const st = store.status || {};
   if (baseState.value === "ready") {
-    const left = Math.min(
-      (st.idle_stop_min || 30) * 60 - (st.idle_s || 0),
-      (st.max_hours || 6) * 3600 - (st.ran || 0)
-    );
+    const served = st.served || 0;
+    const hardLeft = Math.max(0, (st.max_hours || 6) * 3600 - (st.ran || 0));
+    if (st.active) {
+      return {
+        val: t("kpi.activeReqs", { n: st.active }),
+        sub:
+          hardLeft <= 1800
+            ? t("kpi.hardCapIn", { left: mmss(hardLeft), served })
+            : t("kpi.activeIdlePaused", { served }),
+      };
+    }
+    const idleLeft = Math.max(0, (st.idle_stop_min || 30) * 60 - (st.idle_s || 0));
+    const hardCloser = hardLeft < idleLeft;
     return {
-      val: st.active ? t("kpi.activeReqs", { n: st.active }) : t("kpi.idleFor", { time: mmss(st.idle_s) }),
-      sub: t("kpi.autoStopIn", { left: mmss(left), served: st.served || 0 }),
+      val: t("kpi.idleFor", { time: mmss(st.idle_s) }),
+      sub: hardCloser
+        ? t("kpi.hardCapIn", { left: mmss(hardLeft), served })
+        : t("kpi.autoStopIn", { left: mmss(idleLeft), served }),
     };
   }
   if (baseState.value === "starting") {
@@ -89,7 +115,7 @@ const totalsText = computed(() => {
 <template>
   <section class="kpi-grid" :aria-label="t('kpi.aria')">
     <div class="kpi-card">
-      <p class="kpi-label">{{ t("kpi.throughput") }}</p>
+      <p class="kpi-label">{{ speedLabel }}</p>
       <p id="kpiSpeed" class="kpi-value tabular">{{ speedText }}</p>
       <p id="kpiHit" class="kpi-sub tabular">{{ hitText }}</p>
     </div>
