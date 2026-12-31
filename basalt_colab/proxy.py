@@ -27,7 +27,7 @@ from basalt_colab.config import (
     parse_toml,
     save_config,
 )
-from basalt_colab.console import render_console_html
+from basalt_colab.console import console_asset
 from basalt_colab.diagnostics import preflight_proxy_check, preflight_proxy_check_summary
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, Manager, VmState
 from basalt_colab.manifest import Manifest
@@ -38,11 +38,51 @@ from basalt_colab.usage import UsageLedger
 
 MAX_BODY = 64 << 20
 SSE_KEEPALIVE_S = 15.0  # Emit SSE comment heartbeats well under Cloudflare's 100s origin read timeout.
+CONSOLE_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=86400"
 HOP = {
     "connection", "keep-alive", "proxy-connection", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "content-length",
     "host", "accept-encoding", "expect", "server", "date",
 }
+
+
+def _accepts_gzip(header: str) -> bool:
+    for raw_item in header.split(","):
+        parts = [p.strip() for p in raw_item.split(";") if p.strip()]
+        if not parts or parts[0].lower() != "gzip":
+            continue
+        q = 1.0
+        for param in parts[1:]:
+            k, sep, v = param.partition("=")
+            if sep and k.strip().lower() == "q":
+                try:
+                    q = float(v.strip())
+                except ValueError:
+                    q = 0.0
+        return q > 0.0
+    return False
+
+
+def _strip_weak_etag(tag: str) -> str:
+    t = tag.strip()
+    if t.startswith(("W/", "w/")):
+        t = t[2:].strip()
+    return t
+
+
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target = _strip_weak_etag(etag)
+    if not target:
+        return False
+    for raw_item in if_none_match.split(","):
+        item = raw_item.strip()
+        if item == "*":
+            return True
+        if item and _strip_weak_etag(item) == target:
+            return True
+    return False
 
 
 def write_opencode_config(paths: Paths, cfg: Config, port: int | None = None) -> None:
@@ -658,6 +698,32 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_console(self, *, head_only: bool = False, cacheable: bool = True) -> None:
+        raw, gz, etag = console_asset()
+        cache_ctrl = CONSOLE_CACHE_CONTROL if cacheable else "no-cache"
+        if _etag_matches(self.headers.get("If-None-Match", ""), etag):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_ctrl)
+            self.send_header("Vary", "Accept-Encoding")
+            self.send_cors()
+            self.end_headers()
+            return
+        use_gzip = _accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        data = gz if use_gzip else raw
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", cache_ctrl)
+        self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_cors()
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(data)
+
     def send_json(self, code: int, obj: Any) -> None:
         self.send_bytes(code, "application/json", json.dumps(obj).encode())
 
@@ -758,6 +824,19 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def do_HEAD(self) -> None:
+        if not self.host_ok():
+            return self.fail(403, "unexpected Host header", obj=error_obj(403, "unexpected Host header", "permission_error"))
+        path = urllib.parse.urlsplit(self.path).path
+        if path in ("/_console", "/_console/"):
+            return self.send_console(head_only=True, cacheable=True)
+        if path == "/" and not self.server.mgr.ready():
+            return self.send_console(head_only=True, cacheable=False)
+        self.send_response(405)
+        self.send_header("Allow", "GET, POST, OPTIONS")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self) -> None:
         self.route(None)
 
@@ -793,7 +872,7 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
         if not self.host_ok():
             return self.fail(403, "unexpected Host header", obj=error_obj(403, "unexpected Host header", "permission_error"))
         if path in ("/_console", "/_console/") and body is None:
-            return self.send_bytes(200, "text/html; charset=utf-8", render_console_html())
+            return self.send_console(cacheable=True)
         if path.startswith("/_control/"):
             return self.control(path, parsed.query, body)
         if path in ("/v1/models", "/models") and body is None:
@@ -835,8 +914,8 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
             finally:
                 mgr.leave()
         if path == "/" and body is None:
-            # GPU is off or booting: serve the unified Control Console directly at /
-            return self.send_bytes(200, "text/html; charset=utf-8", render_console_html())
+            # GPU is off or booting: serve the unified Control Console directly at / (revalidate so ready GPU switches to Basalt UI)
+            return self.send_console(cacheable=False)
         if path in ("/health", "/v1/health"):
             return self.send_json(503, dict(error_obj(503, f"gpu vm {mgr.state}"), status=mgr.state))
         self.fail(503, f"gpu vm {mgr.state}; a POST to /v1/... or /_console starts it")
