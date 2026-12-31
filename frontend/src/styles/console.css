@@ -1543,6 +1543,7 @@ dialog.preset-dlg[open]:where(:not([data-closing]))::backdrop {
 /* Responsive Breakpoints */
 @media (max-width: 1060px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-sub { white-space: normal; line-height: 1.35; }
   .control-strip, .control-strip.cols-3 { grid-template-columns: 1fr; }
   .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -1559,7 +1560,6 @@ dialog.preset-dlg[open]:where(:not([data-closing]))::backdrop {
   .sidebar::-webkit-scrollbar { display: none; }
   .nav-btn { width: auto; flex: none; padding: 8px 10px; gap: 6px; font-size: 13px; }
   .nav-btn svg { width: 15px; height: 15px; }
-  .kpi-sub { white-space: normal; line-height: 1.35; }
   .family-bar { flex-direction: column; align-items: stretch; gap: 8px; }
   .family-bar .seg { width: 100%; max-width: 100%; }
   .family-bar .seg-item { flex: 1; min-width: 0; }

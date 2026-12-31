@@ -355,6 +355,43 @@ class ControlProxyTests(unittest.TestCase):
             srv.server_close()
             th.join(timeout=3)
 
+    def test_status_hard_cap_left_s_uses_t0_not_allocated_ts(self) -> None:
+        cfg = config.Config()
+        cfg.colab.max_hours = 6.0
+        config.save_config(cfg, self.p)
+
+        m = manifest.load_manifest(self.p.vm_dir)
+        logger = colab.Logger(self.p, echo=False)
+        ledger = usage.UsageLedger(self.p.usage_file)
+        mgr = lifecycle.Manager(self.p, cfg, m, ledger, logger)
+
+        # OFF: hard_cap_left_s is None
+        self.assertIsNone(mgr.status()["hard_cap_left_s"])
+
+        # READY after 1 hour of GPU queueing (t0 is 2h ago, allocated_ts is 1h ago):
+        # hard_cap_left_s must reflect 4h left (from t0), NOT 5h (from allocated_ts).
+        now = 1_700_000_000.0
+        with mgr.cond:
+            mgr.state = lifecycle.VmState.READY
+            mgr.tunnel_ok = True
+            mgr.sess = {
+                "name": cfg.colab.session,
+                "t0": now - 7200.0,
+                "allocated_ts": now - 3600.0,
+            }
+            mgr.last_activity = now - 10.0
+
+        with mock.patch("basalt_colab.lifecycle.time.time", return_value=now):
+            st = mgr.status()
+        self.assertEqual(st["hard_cap_left_s"], 4 * 3600)
+        self.assertAlmostEqual(st["ran"], 3600.0, places=3)
+        self.assertEqual(st["idle_s"], 10)
+
+        # Past hard cap clamps cleanly to 0
+        with mock.patch("basalt_colab.lifecycle.time.time", return_value=now + 5 * 3600.0):
+            st_over = mgr.status()
+        self.assertEqual(st_over["hard_cap_left_s"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

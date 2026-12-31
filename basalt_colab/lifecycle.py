@@ -1126,10 +1126,11 @@ class Manager:
         api_key = self._api_key()
         proxy_summary = self.proxy_nodes.summary() if self.proxy_nodes is not None else None
         with self.cond:
+            now = time.time()
             s = self.sess or {}
             state: str = "ready (tunnel reconnecting)" if self.state is VmState.READY and not self.tunnel_ok else str(self.state)
             alloc_ts = s.get("allocated_ts")
-            ran = (time.time() - float(alloc_ts)) if (alloc_ts and self.state is not VmState.OFF) else None
+            ran = (now - float(alloc_ts)) if (alloc_ts and self.state is not VmState.OFF) else None
             cu = (ran / 3600.0 * self.manifest.g4_cu_per_hour) if ran is not None else None
             steps_view = [
                 {"key": k, "elapsed_s": max(0, int(at - self.begun)), "label": lbl}
@@ -1137,6 +1138,12 @@ class Manager:
                 if lbl
             ]
             running_cfg = self.cfg.clone()
+            t0_ts = s.get("t0")
+            hard_cap_left_s = (
+                max(0, int(float(t0_ts) + running_cfg.colab.max_hours * 3600.0 - now))
+                if (t0_ts and self.state in (VmState.STARTING, VmState.READY))
+                else None
+            )
             pending_basalt = self._pending_basalt
             trace_snap = self._trace.snapshot()
             pf_err = self.preflight_error
@@ -1171,9 +1178,10 @@ class Manager:
                 "cu": cu,
                 "g4_cu_per_hour": self.manifest.g4_cu_per_hour,
                 "last_stop": self.last_stop,
-                "idle_s": round(time.time() - self.last_activity),
+                "idle_s": max(0, round(now - self.last_activity)),
                 "idle_stop_min": running_cfg.colab.idle_min,
                 "max_hours": running_cfg.colab.max_hours,
+                "hard_cap_left_s": hard_cap_left_s,
                 "effort": running_cfg.basalt.effort,
                 "wait_gpu": running_cfg.colab.wait_gpu,
                 "wait_gpu_min": running_cfg.colab.wait_gpu_min,

@@ -27,11 +27,12 @@ const hitText = computed(() => {
   if (baseState.value === "ready" && (b.hit_rate != null || b.pcie_share != null)) {
     const hit = b.hit_rate != null ? `${(b.hit_rate * 100).toFixed(1)}%` : "—";
     const pcie = b.pcie_share != null ? `${(b.pcie_share * 100).toFixed(1)}%` : "—";
-    if (isLiveSpeed.value && b.last_tok_s != null) {
+    if (isLiveSpeed.value && b.last_tok_s != null && b.hit_rate != null) {
       return t("kpi.vramHitWithLast", { last: b.last_tok_s.toFixed(1), hit });
     }
     return t("kpi.vramHit", { hit, pcie });
   }
+  if (isLiveSpeed.value) return t("kpi.firstReqRunning");
   if (baseState.value === "ready") return t("kpi.readyNoReq");
   if (baseState.value === "starting") return t("kpi.startingWait");
   return t("kpi.offSpeed");
@@ -41,7 +42,10 @@ const activityInfo = computed(() => {
   const st = store.status || {};
   if (baseState.value === "ready") {
     const served = st.served || 0;
-    const hardLeft = Math.max(0, (st.max_hours || 6) * 3600 - (st.ran || 0));
+    const hardLeft =
+      st.hard_cap_left_s != null
+        ? Math.max(0, st.hard_cap_left_s)
+        : Math.max(0, (st.max_hours || 6) * 3600 - (st.ran || 0));
     if (st.active) {
       return {
         val: t("kpi.activeReqs", { n: st.active }),
@@ -117,22 +121,22 @@ const totalsText = computed(() => {
     <div class="kpi-card">
       <p class="kpi-label">{{ speedLabel }}</p>
       <p id="kpiSpeed" class="kpi-value tabular">{{ speedText }}</p>
-      <p id="kpiHit" class="kpi-sub tabular">{{ hitText }}</p>
+      <p id="kpiHit" class="kpi-sub tabular" :title="hitText">{{ hitText }}</p>
     </div>
     <div class="kpi-card">
       <p class="kpi-label">{{ t("kpi.status") }}</p>
       <p id="kpiActivity" class="kpi-value tabular">{{ activityInfo.val }}</p>
-      <p id="kpiIdle" class="kpi-sub tabular">{{ activityInfo.sub }}</p>
+      <p id="kpiIdle" class="kpi-sub tabular" :title="activityInfo.sub">{{ activityInfo.sub }}</p>
     </div>
     <div class="kpi-card">
       <p class="kpi-label">{{ t("kpi.sessionCost") }}</p>
       <p id="kpiSessionCu" class="kpi-value tabular">{{ sessionCuText }}</p>
-      <p id="kpiRan" class="kpi-sub tabular">{{ ranText }}</p>
+      <p id="kpiRan" class="kpi-sub tabular" :title="ranText">{{ ranText }}</p>
     </div>
     <div class="kpi-card">
       <p class="kpi-label">{{ t("kpi.monthCu") }}</p>
       <p id="kpiMonthCu" class="kpi-value tabular">{{ monthCuText }}</p>
-      <p id="kpiTotals" class="kpi-sub tabular">{{ totalsText }}</p>
+      <p id="kpiTotals" class="kpi-sub tabular" :title="totalsText">{{ totalsText }}</p>
     </div>
   </section>
 </template>

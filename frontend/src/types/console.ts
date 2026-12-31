@@ -141,6 +141,7 @@ export interface ServerStatus {
   idle_s?: number;
   idle_stop_min?: number;
   max_hours?: number;
+  hard_cap_left_s?: number | null;
   wait_gpu_min?: number;
   ran?: number | null;
   cu?: number | null;
