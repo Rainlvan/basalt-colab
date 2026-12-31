@@ -37,6 +37,7 @@ from basalt_colab.proxy_nodes import ProxyNodeError, ProxyNodeManager
 from basalt_colab.usage import UsageLedger
 
 MAX_BODY = 64 << 20
+SSE_KEEPALIVE_S = 15.0  # Emit SSE comment heartbeats well under Cloudflare's 100s origin read timeout.
 HOP = {
     "connection", "keep-alive", "proxy-connection", "proxy-authorization",
     "te", "trailer", "transfer-encoding", "upgrade", "content-length",
@@ -842,16 +843,17 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
 
     def held(self, body: bytes) -> None:
         mgr = self.server.mgr
-        if mgr.enter():
-            try:
-                return self.forward(body)
-            finally:
-                mgr.leave()
         stream = False
         try:
-            stream = bool(json.loads(body).get("stream")) if body else False
+            parsed_req = json.loads(body) if body else None
+            stream = bool(parsed_req.get("stream")) if isinstance(parsed_req, dict) else False
         except (ValueError, AttributeError):
             pass
+        if mgr.enter():
+            try:
+                return self.forward(body, want_sse=stream)
+            finally:
+                mgr.leave()
         if not stream:
             err = mgr.acquire(is_gone=self.client_gone)
             if err == "client disconnected":
@@ -879,11 +881,11 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
             if err:
                 return self.fail(503, err, sse=True)
         try:
-            self.forward(body, sse=stream)
+            self.forward(body, sse=stream, want_sse=stream)
         finally:
             mgr.leave()
 
-    def forward(self, body: bytes | None, sse: bool = False) -> None:
+    def forward(self, body: bytes | None, sse: bool = False, want_sse: bool = False) -> None:
         mgr = self.server.mgr
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         done = threading.Event()
@@ -931,6 +933,33 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                 cur_conn[0] = c
                 try:
                     c.request(self.command, self.path, body=body, headers=headers)
+                    if (sse or want_sse) and c.sock is not None and SSE_KEEPALIVE_S > 0:
+                        wait_deadline = time.monotonic() + UPSTREAM_TIMEOUT
+                        with selectors.DefaultSelector() as sel:
+                            sel.register(c.sock, selectors.EVENT_READ)
+                            while not aborted[0]:
+                                rem = wait_deadline - time.monotonic()
+                                if rem <= 0:
+                                    raise TimeoutError("upstream response header timeout")
+                                if sel.select(timeout=min(SSE_KEEPALIVE_S, rem)):
+                                    break
+                                if aborted[0]:
+                                    self.close_connection = True
+                                    c.close()
+                                    return
+                                try:
+                                    if not sse:
+                                        self.start_chunked("text/event-stream")
+                                        sse = True
+                                    self.chunk(b": keepalive\n\n")
+                                except OSError:
+                                    self.close_connection = True
+                                    c.close()
+                                    return
+                    if aborted[0]:
+                        self.close_connection = True
+                        c.close()
+                        return
                     resp = c.getresponse()
                     conn = c
                     break
@@ -952,7 +981,7 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                     if not isinstance(obj, dict) or "error" not in obj:
                         obj = error_obj(resp.status, raw.decode("utf-8", "replace")[:500], "upstream_error")
                     return self.fail(resp.status, "", True, obj)
-                self.pipe(resp, True)
+                self.pipe(resp, True, sse_keepalive=True, conn=conn, aborted=aborted)
                 return
             self.send_response(resp.status, resp.reason)
             has_acao = False
@@ -963,6 +992,7 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                     self.send_header(k, v)
             if not has_acao:
                 self.send_cors()
+            is_sse_resp = "text/event-stream" in (resp.getheader("Content-Type") or "").lower()
             n = resp.getheader("Content-Length")
             if n is not None and not resp.chunked:
                 self.send_header("Content-Length", n)
@@ -971,7 +1001,13 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
             else:
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                self.pipe(resp, True)
+                self.pipe(
+                    resp,
+                    True,
+                    sse_keepalive=is_sse_resp and resp.status == 200,
+                    conn=conn,
+                    aborted=aborted,
+                )
         except (OSError, http.client.HTTPException):
             self.close_connection = True
         finally:
@@ -987,16 +1023,69 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
             if conn is not None:
                 conn.close()
 
-    def pipe(self, resp: http.client.HTTPResponse, chunked: bool) -> None:
-        while True:
-            data = resp.read1(65536) if chunked else resp.read(65536)
-            if not data:
-                break
+    def pipe(
+        self,
+        resp: http.client.HTTPResponse,
+        chunked: bool,
+        *,
+        sse_keepalive: bool = False,
+        conn: http.client.HTTPConnection | None = None,
+        aborted: list[bool] | None = None,
+    ) -> None:
+        if not (chunked and sse_keepalive and SSE_KEEPALIVE_S > 0):
+            while True:
+                data = resp.read1(65536) if chunked else resp.read(65536)
+                if not data:
+                    break
+                if chunked:
+                    self.chunk(data)
+                else:
+                    self.wfile.write(data)
             if chunked:
-                self.chunk(data)
-            else:
-                self.wfile.write(data)
-        if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+            return
+
+        write_lock = threading.Lock()
+        ka_stop = threading.Event()
+        last_write = [time.monotonic()]
+        at_line_boundary = [True]
+        client_err = [False]
+
+        def keepalive_loop() -> None:
+            while not ka_stop.wait(timeout=max(0.05, SSE_KEEPALIVE_S / 2.0)):
+                with write_lock:
+                    if ka_stop.is_set() or (aborted is not None and aborted[0]):
+                        return
+                    now = time.monotonic()
+                    if at_line_boundary[0] and (now - last_write[0]) >= SSE_KEEPALIVE_S:
+                        try:
+                            self.chunk(b": keepalive\n\n")
+                            last_write[0] = now
+                        except OSError:
+                            client_err[0] = True
+                            if aborted is not None:
+                                aborted[0] = True
+                            abort_upstream(conn)
+                            return
+
+        ka_thread = threading.Thread(target=keepalive_loop, daemon=True)
+        ka_thread.start()
+        try:
+            while True:
+                data = resp.read1(65536)
+                if not data:
+                    break
+                with write_lock:
+                    self.chunk(data)
+                    last_write[0] = time.monotonic()
+                    at_line_boundary[0] = data.endswith(b"\n")
+        finally:
+            ka_stop.set()
+            ka_thread.join(timeout=2.0)
+        if client_err[0]:
+            self.close_connection = True
+            return
+        with write_lock:
             self.wfile.write(b"0\r\n\r\n")
 
 

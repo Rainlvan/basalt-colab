@@ -317,6 +317,8 @@ class ConfigAndUnitTests(unittest.TestCase):
         self.assertEqual(dsh_b["id"], "dsh")
         self.assertIn("- id: llm-pi-ai", dsh_b["snippet"])
         self.assertIn("apiKeyEnv: BASALT_API_KEY", dsh_b["snippet"])
+        self.assertIn("timeoutMs: 1800000", dsh_b["snippet"])
+        self.assertIn("streamIdleTimeoutMs: 1800000", dsh_b["snippet"])
         self.assertIn("supportsDeveloperRole: false", dsh_b["snippet"])
         self.assertIn("maxTokensField: max_tokens", dsh_b["snippet"])
         self.assertIn("off: none", dsh_b["snippet"])
