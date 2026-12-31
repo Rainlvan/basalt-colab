@@ -793,7 +793,8 @@ class Manager:
         s["watchdog"] = spawn_watchdog(self.paths, session, t0, cfg.colab.max_hours, cfg.colab.idle_min)
         save_session(self.paths, s)
         self.sess = s
-        proxy_note = f", proxy {redact(control_proxy)}" if control_proxy else ""
+        eff_proxy_log = active_node_url if proxy_ov is None and active_node_url else control_proxy
+        proxy_note = f", proxy {redact(eff_proxy_log)}" if eff_proxy_log else ""
         self.logger.log(
             f"up: {model_id} ({cfg.describe_engine()}, {cfg.describe_uncensor()}), balance {bal:.2f} CU, "
             f"alloc {alloc_backend}{proxy_note}, hard stop {cfg.colab.max_hours:.1f} h, idle stop {cfg.colab.idle_min:.1f} min"

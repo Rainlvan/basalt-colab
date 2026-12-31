@@ -345,6 +345,11 @@ class MultiUserControlTests(unittest.TestCase):
                     time.sleep(0.28)
                     send_chunk(b'"ok"}\n\n')
                     send_chunk(b"data: [DONE]\n\n")
+                elif mode == "multiline_event":
+                    send_chunk(b"event: content_block_delta\n")
+                    time.sleep(0.32)
+                    send_chunk(b'data: {"delta":"ok"}\n\n')
+                    send_chunk(b"data: [DONE]\n\n")
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
 
@@ -379,7 +384,16 @@ class MultiUserControlTests(unittest.TestCase):
             self.assertNotIn(": keepalive", str(body3))
             self.assertIn('data: {"part":"ok"}\n\n', str(body3))
 
-            # 4. Fast 400 error (< SSE_KEEPALIVE_S): preserves native HTTP 400 status & JSON body
+            # 4. Multi-line SSE event split after event: line: emits single-line `: keepalive\n`
+            #    WITHOUT inserting a blank line `\n\n` that would prematurely dispatch an empty event.
+            st4m, body4m = self._req("POST", "/v1/messages", {"stream": True, "mode": "multiline_event"})
+            self.assertEqual(st4m, 200)
+            body4m_s = str(body4m)
+            self.assertIn("event: content_block_delta\n: keepalive\n", body4m_s)
+            self.assertNotIn("event: content_block_delta\n: keepalive\n\n", body4m_s)
+            self.assertIn('data: {"delta":"ok"}\n\n', body4m_s)
+
+            # 5. Fast 400 error (< SSE_KEEPALIVE_S): preserves native HTTP 400 status & JSON body
             st4, body4 = self._req("POST", "/v1/chat/completions", {"stream": True, "mode": "fast_400"})
             self.assertEqual(st4, 400)
             self.assertEqual(body4, {"error": {"message": "bad request"}})

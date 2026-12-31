@@ -141,7 +141,18 @@ export const loadedPacks = computed<PackMeta[]>(() => {
 
 export const activeProxyNode = computed<ProxyNodeSummary | null>(() => {
   if (!store.proxyNodesSupported) return null;
-  return store.proxyNodes?.active || store.status?.proxy_node || null;
+  const live = store.status?.proxy_node || null;
+  const cached = store.proxyNodes?.active || null;
+  if (cached && live && cached.id === live.id) {
+    return {
+      ...cached,
+      running: live.running,
+      error: live.error,
+      core_available: live.core_available,
+      core_installing: live.core_installing,
+    };
+  }
+  return cached || live;
 });
 
 export const dirtySummary = computed(() => {
@@ -672,11 +683,17 @@ async function startEventStream(): Promise<void> {
   }
 }
 
+export function getSyncEpoch(): number {
+  return syncEpoch;
+}
+
 export async function verifyAndBoot(): Promise<void> {
+  const epoch = syncEpoch;
   let hasProxyNodes = false;
   try {
     const r = await apiFetch("/_control/status");
     const parsed = await readJsonSafe<ServerStatus & { error?: { message?: string } }>(r);
+    if (epoch !== syncEpoch) return;
     if (!parsed.ok || !parsed.data) throw new Error(parsed.data?.error?.message || `HTTP ${parsed.status}`);
     store.authError = "";
     store.authenticated = true;
@@ -685,6 +702,7 @@ export async function verifyAndBoot(): Promise<void> {
     if (!hasProxyNodes) store.proxyNodes = null;
     applyStatusUpdate(parsed.data);
   } catch (e) {
+    if (epoch !== syncEpoch) return;
     const msg = e instanceof Error ? e.message : String(e);
     if (msg !== "unauthorized") {
       store.authenticated = false;
@@ -699,6 +717,7 @@ export async function verifyAndBoot(): Promise<void> {
     loadLogs({ showError: false }),
     ...(hasProxyNodes ? [loadProxyNodes({ showError: false })] : []),
   ]);
+  if (epoch !== syncEpoch || !store.authenticated) return;
   void startEventStream();
 }
 
@@ -972,9 +991,11 @@ async function streamControl(
 }
 
 export async function fetchFreshStatus(): Promise<ServerStatus | null> {
+  const epoch = syncEpoch;
   try {
     const r = await apiFetch("/_control/status");
     const parsed = await readJsonSafe<ServerStatus>(r);
+    if (epoch !== syncEpoch || !store.authenticated) return null;
     if (parsed.ok && parsed.data) {
       applyStatusUpdate(parsed.data);
       return parsed.data;
@@ -1387,6 +1408,7 @@ export async function loadProxyNodes({ showError = false } = {}): Promise<ProxyN
 
 export async function selectProxyNode(id: string): Promise<boolean> {
   if (store.nodeBusy || !store.proxyNodesSupported) return false;
+  const epoch = syncEpoch;
   store.nodeBusy = true;
   store.nodeLastError = "";
   try {
@@ -1395,6 +1417,7 @@ export async function selectProxyNode(id: string): Promise<boolean> {
       body: JSON.stringify({ action: "select", id }),
     });
     const parsed = await readJsonSafe<ProxyNodesResponse & { error?: { message?: string } }>(r);
+    if (epoch !== syncEpoch || !store.authenticated) return false;
     if (!parsed.ok || !parsed.data) {
       const errMsg = parsed.data?.error?.message || `HTTP ${parsed.status}`;
       store.nodeLastError = errMsg;
@@ -1411,17 +1434,19 @@ export async function selectProxyNode(id: string): Promise<boolean> {
     );
     return true;
   } catch (e) {
+    if (epoch !== syncEpoch || !store.authenticated) return false;
     const msg = e instanceof Error ? e.message : String(e);
     store.nodeLastError = msg;
     if (msg !== "unauthorized") toast(t("store.selectNodeFail", { msg }), "err", 5500);
     return false;
   } finally {
-    store.nodeBusy = false;
+    if (epoch === syncEpoch) store.nodeBusy = false;
   }
 }
 
 export async function testProxyNode(id: string): Promise<ProxyNodesResponse | null> {
   if (store.testingNodeId !== null || !store.proxyNodesSupported) return null;
+  const epoch = syncEpoch;
   store.testingNodeId = id;
   store.nodeLastError = "";
   try {
@@ -1430,6 +1455,7 @@ export async function testProxyNode(id: string): Promise<ProxyNodesResponse | nu
       body: JSON.stringify({ action: "test", id }),
     });
     const parsed = await readJsonSafe<ProxyNodesResponse & { error?: { message?: string } }>(r);
+    if (epoch !== syncEpoch || !store.authenticated) return null;
     if (!parsed.ok || !parsed.data) {
       const errMsg = parsed.data?.error?.message || `HTTP ${parsed.status}`;
       store.nodeLastError = errMsg;
@@ -1449,17 +1475,19 @@ export async function testProxyNode(id: string): Promise<ProxyNodesResponse | nu
     }
     return parsed.data;
   } catch (e) {
+    if (epoch !== syncEpoch || !store.authenticated) return null;
     const msg = e instanceof Error ? e.message : String(e);
     store.nodeLastError = msg;
     if (msg !== "unauthorized") toast(t("store.testNodeFail", { msg }), "err", 5500);
     return null;
   } finally {
-    store.testingNodeId = null;
+    if (epoch === syncEpoch) store.testingNodeId = null;
   }
 }
 
 export async function installProxyCore(): Promise<(ProxyNodesResponse & { already_installed?: boolean }) | null> {
   if (store.nodeBusy || !store.proxyNodesSupported) return null;
+  const epoch = syncEpoch;
   store.nodeBusy = true;
   store.nodeLastError = "";
   try {
@@ -1470,6 +1498,7 @@ export async function installProxyCore(): Promise<(ProxyNodesResponse & { alread
     const parsed = await readJsonSafe<
       ProxyNodesResponse & { already_installed?: boolean; error?: { message?: string } }
     >(r);
+    if (epoch !== syncEpoch || !store.authenticated) return null;
     if (!parsed.ok || !parsed.data) {
       const errMsg = parsed.data?.error?.message || `HTTP ${parsed.status}`;
       store.nodeLastError = errMsg;
@@ -1479,12 +1508,13 @@ export async function installProxyCore(): Promise<(ProxyNodesResponse & { alread
     store.proxyNodes = parsed.data;
     return parsed.data;
   } catch (e) {
+    if (epoch !== syncEpoch || !store.authenticated) return null;
     const msg = e instanceof Error ? e.message : String(e);
     store.nodeLastError = msg;
     if (msg !== "unauthorized") toast(t("nodes.installCoreFail", { msg }), "err", 5500);
     return null;
   } finally {
-    store.nodeBusy = false;
+    if (epoch === syncEpoch) store.nodeBusy = false;
   }
 }
 

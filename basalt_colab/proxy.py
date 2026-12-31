@@ -830,7 +830,9 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path in ("/_console", "/_console/"):
             return self.send_console(head_only=True, cacheable=True)
-        if path == "/" and not self.server.mgr.ready():
+        if path == "/":
+            if self.server.mgr.ready():
+                return self.forward(None)
             return self.send_console(head_only=True, cacheable=False)
         self.send_response(405)
         self.send_header("Allow", "GET, POST, OPTIONS")
@@ -1012,29 +1014,37 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                 cur_conn[0] = c
                 try:
                     c.request(self.command, self.path, body=body, headers=headers)
-                    if (sse or want_sse) and c.sock is not None and SSE_KEEPALIVE_S > 0:
+                    sock = c.sock
+                    if (sse or want_sse) and sock is not None and SSE_KEEPALIVE_S > 0:
                         wait_deadline = time.monotonic() + UPSTREAM_TIMEOUT
-                        with selectors.DefaultSelector() as sel:
-                            sel.register(c.sock, selectors.EVENT_READ)
-                            while not aborted[0]:
-                                rem = wait_deadline - time.monotonic()
-                                if rem <= 0:
-                                    raise TimeoutError("upstream response header timeout")
-                                if sel.select(timeout=min(SSE_KEEPALIVE_S, rem)):
-                                    break
-                                if aborted[0]:
-                                    self.close_connection = True
-                                    c.close()
-                                    return
-                                try:
-                                    if not sse:
-                                        self.start_chunked("text/event-stream")
-                                        sse = True
-                                    self.chunk(b": keepalive\n\n")
-                                except OSError:
-                                    self.close_connection = True
-                                    c.close()
-                                    return
+                        try:
+                            with selectors.DefaultSelector() as sel:
+                                sel.register(sock, selectors.EVENT_READ)
+                                while not aborted[0]:
+                                    rem = wait_deadline - time.monotonic()
+                                    if rem <= 0:
+                                        raise TimeoutError("upstream response header timeout")
+                                    if sel.select(timeout=min(SSE_KEEPALIVE_S, rem)):
+                                        break
+                                    if aborted[0]:
+                                        self.close_connection = True
+                                        c.close()
+                                        return
+                                    try:
+                                        if not sse:
+                                            self.start_chunked("text/event-stream")
+                                            sse = True
+                                        self.chunk(b": keepalive\n\n")
+                                    except OSError:
+                                        self.close_connection = True
+                                        c.close()
+                                        return
+                        except ValueError:
+                            if aborted[0]:
+                                self.close_connection = True
+                                c.close()
+                                return
+                            raise
                     if aborted[0]:
                         self.close_connection = True
                         c.close()
@@ -1127,25 +1137,42 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
         write_lock = threading.Lock()
         ka_stop = threading.Event()
         last_write = [time.monotonic()]
-        at_line_boundary = [True]
+        tail = [b"\n\n"]
         client_err = [False]
 
         def keepalive_loop() -> None:
-            while not ka_stop.wait(timeout=max(0.05, SSE_KEEPALIVE_S / 2.0)):
+            while True:
                 with write_lock:
                     if ka_stop.is_set() or (aborted is not None and aborted[0]):
                         return
                     now = time.monotonic()
-                    if at_line_boundary[0] and (now - last_write[0]) >= SSE_KEEPALIVE_S:
-                        try:
-                            self.chunk(b": keepalive\n\n")
-                            last_write[0] = now
-                        except OSError:
-                            client_err[0] = True
-                            if aborted is not None:
-                                aborted[0] = True
-                            abort_upstream(conn)
-                            return
+                    elapsed = now - last_write[0]
+                    if elapsed >= SSE_KEEPALIVE_S:
+                        t = tail[0]
+                        if t.endswith((b"\n\n", b"\r\n\r\n", b"\r\r")):
+                            hb = b": keepalive\n\n"
+                        elif t.endswith((b"\n", b"\r")):
+                            # Inside an incomplete multi-line SSE event (e.g. after event: ... before data: ...):
+                            # emit a single-line comment without a blank line so we don't dispatch an empty event.
+                            hb = b": keepalive\n"
+                        else:
+                            hb = b""
+                        if hb:
+                            try:
+                                self.chunk(hb)
+                                last_write[0] = now
+                                tail[0] = (t + hb)[-4:]
+                            except OSError:
+                                client_err[0] = True
+                                if aborted is not None:
+                                    aborted[0] = True
+                                abort_upstream(conn)
+                                return
+                        wait_s = SSE_KEEPALIVE_S if hb else max(0.05, SSE_KEEPALIVE_S / 4.0)
+                    else:
+                        wait_s = max(0.05, SSE_KEEPALIVE_S - elapsed)
+                if ka_stop.wait(timeout=wait_s):
+                    return
 
         ka_thread = threading.Thread(target=keepalive_loop, daemon=True)
         ka_thread.start()
@@ -1157,7 +1184,7 @@ class Handler(_ControlPlaneMixin, BaseHTTPRequestHandler):
                 with write_lock:
                     self.chunk(data)
                     last_write[0] = time.monotonic()
-                    at_line_boundary[0] = data.endswith(b"\n")
+                    tail[0] = (tail[0] + data)[-4:]
         finally:
             ka_stop.set()
             ka_thread.join(timeout=2.0)

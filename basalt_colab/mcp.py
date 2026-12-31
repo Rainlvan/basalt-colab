@@ -713,6 +713,13 @@ class ColabCliBridge:
         active = resolve_active_proxy_url(self._paths or get_paths())
         return active if active else resolve_control_proxy(self._paths)
 
+    _LOCAL_BRIDGE_ACTIONS = frozenset({
+        "read_oauth_json",
+        "write_oauth_json",
+        "register_session",
+        "refresh_session_token",
+    })
+
     def _run_bridge(
         self,
         payload: dict[str, Any],
@@ -721,7 +728,11 @@ class ColabCliBridge:
     ) -> dict[str, Any]:
         if not self.python_exe:
             raise McpUnavailableError("google-colab-cli Python interpreter not found")
-        env = colab_env(control_proxy=self._proxy_url)
+        action = str(payload.get("action") or "")
+        if action in self._LOCAL_BRIDGE_ACTIONS:
+            env = colab_env(include_proxy=False)
+        else:
+            env = colab_env(control_proxy=self._effective_proxy())
         # Safety net: guarantee no internal colab_cli HTTP call can ever hang without a socket timeout.
         env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "15")
         last_err: McpUnavailableError | None = None

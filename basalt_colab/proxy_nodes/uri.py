@@ -79,7 +79,7 @@ def is_loopback_url(url: str) -> bool:
         host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
     except ValueError:
         return False
-    return host in LOOPBACK_HOSTS
+    return host in LOOPBACK_HOSTS or host.endswith(".localhost")
 
 
 def merge_no_proxy(existing: str = "") -> str:

@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import {
   apiFetch,
+  getSyncEpoch,
   installProxyCore,
   loadProxyNodes,
   readJsonSafe,
@@ -29,6 +30,8 @@ const SUPPORTED_VLESS_SECURITY = new Set(["", "none", "tls", "reality"]);
 const dlgRef = ref<HTMLDialogElement | null>(null);
 const formRef = ref<HTMLFormElement | null>(null);
 const uriInputRef = ref<HTMLTextAreaElement | null>(null);
+const tabListRef = ref<HTMLButtonElement | null>(null);
+const tabAddRef = ref<HTMLButtonElement | null>(null);
 
 const msgText = ref("");
 const msgKind = ref<"" | "ok" | "err" | "warn">("");
@@ -242,6 +245,7 @@ async function onAddSubmit(): Promise<void> {
     uriInputRef.value?.focus();
     return;
   }
+  const epoch = getSyncEpoch();
   store.nodeBusy = true;
   setMsg(t("nodes.savingAndVerifying"), "warn");
   try {
@@ -255,6 +259,7 @@ async function onAddSubmit(): Promise<void> {
       }),
     });
     const parsed = await readJsonSafe<ProxyNodesResponse & { error?: { message?: string } }>(r);
+    if (epoch !== getSyncEpoch() || !store.authenticated) return;
     if (!parsed.ok || !parsed.data) {
       const errMsg = parsed.data?.error?.message || `HTTP ${parsed.status}`;
       setMsg(t("nodes.addFail", { msg: errMsg }), "err");
@@ -272,12 +277,13 @@ async function onAddSubmit(): Promise<void> {
       setMsg(t("nodes.addedOk", { suffix }), "ok");
     }
   } catch (e) {
+    if (epoch !== getSyncEpoch() || !store.authenticated) return;
     const msg = e instanceof Error ? e.message : String(e);
     if (msg !== "unauthorized") {
       setMsg(t("nodes.addFail", { msg }), "err");
     }
   } finally {
-    store.nodeBusy = false;
+    if (epoch === getSyncEpoch()) store.nodeBusy = false;
   }
 }
 
@@ -323,6 +329,7 @@ async function onDeleteClick(node: ProxyNodeItem): Promise<void> {
     clearTimeout(armedTimer);
     armedTimer = null;
   }
+  const epoch = getSyncEpoch();
   store.nodeBusy = true;
   try {
     const r = await apiFetch("/_control/nodes", {
@@ -330,6 +337,7 @@ async function onDeleteClick(node: ProxyNodeItem): Promise<void> {
       body: JSON.stringify({ action: "delete", id: node.id }),
     });
     const parsed = await readJsonSafe<ProxyNodesResponse & { error?: { message?: string } }>(r);
+    if (epoch !== getSyncEpoch() || !store.authenticated) return;
     if (!parsed.ok || !parsed.data) {
       const errMsg = parsed.data?.error?.message || `HTTP ${parsed.status}`;
       setMsg(t("nodes.deleteFail", { msg: errMsg }), "err");
@@ -338,13 +346,31 @@ async function onDeleteClick(node: ProxyNodeItem): Promise<void> {
     store.proxyNodes = parsed.data;
     setMsg(t("nodes.deletedMsg", { name: node.name }), "ok");
   } catch (e) {
+    if (epoch !== getSyncEpoch() || !store.authenticated) return;
     const msg = e instanceof Error ? e.message : String(e);
     if (msg !== "unauthorized") {
       setMsg(t("nodes.deleteFail", { msg }), "err");
     }
   } finally {
-    store.nodeBusy = false;
+    if (epoch === getSyncEpoch()) store.nodeBusy = false;
   }
+}
+
+function onTabKeydown(ev: KeyboardEvent): void {
+  let next: ProxyNodeTab | null = null;
+  if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+    next = store.nodeTab === "list" ? "add" : "list";
+  } else if (ev.key === "Home") {
+    next = "list";
+  } else if (ev.key === "End") {
+    next = "add";
+  }
+  if (!next) return;
+  ev.preventDefault();
+  setTab(next);
+  void nextTick(() => {
+    (next === "list" ? tabListRef.value : tabAddRef.value)?.focus();
+  });
 }
 
 function stopInstallPoll(): void {
@@ -457,9 +483,10 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <div class="preset-dlg-tabs" role="tablist" :aria-label="t('nodes.tabsAria')">
+    <div class="preset-dlg-tabs" role="tablist" :aria-label="t('nodes.tabsAria')" @keydown="onTabKeydown">
       <button
         id="nodeTabList"
+        ref="tabListRef"
         type="button"
         class="tab-btn"
         role="tab"
@@ -470,6 +497,7 @@ onUnmounted(() => {
       >{{ t("nodes.tabList", { n: nodesList.length + 1 }) }}</button>
       <button
         id="nodeTabAdd"
+        ref="tabAddRef"
         type="button"
         class="tab-btn"
         role="tab"

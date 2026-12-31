@@ -390,9 +390,17 @@ def handover_mcp_runtime(
     save_session(paths, s)
 
     def _cleanup_on_abort() -> None:
-        colab_run(["stop", "-s", session], 60)
+        rc_stop, _ = colab_run(["stop", "-s", session], 60)
+        if rc_stop != 0:
+            colab_run(["stop", "-s", session], 60, control_proxy="")
         if rt_name:
-            client.delete_runtime(quota_project, rt_name, timeout=30.0)
+            try:
+                del_res = client.delete_runtime(quota_project, rt_name, timeout=30.0)
+                deleted = not del_res.is_error and del_res.http_status in (200, 404)
+            except (McpError, ProxyNodeError):
+                deleted = False
+            if not deleted:
+                ensure_mcp_runtime_deleted(paths, s, logger, proxy_url="")
 
     try:
         check_stop()
@@ -465,6 +473,8 @@ def alloc_via_mcp(
             if control_proxy is not None
             else prepare_mcp_client(paths, cfg)
         )
+    except ProxyNodeError as exc:
+        raise StartError(f"proxy node error: {exc}") from exc
     except (McpUnavailableError, McpAuthError, McpError) as exc:
         if alloc_backend == "auto":
             logger.log(f"MCP allocator unavailable ({exc}); falling back to colab CLI")
@@ -473,7 +483,10 @@ def alloc_via_mcp(
 
     logger.log(f"allocating G4 via Colab Remote MCP (quota_project={quota_project})")
     hooks.set_channel("mcp")
-    ok_base, base_rts, _ = client.list_runtimes(quota_project, timeout=30.0)
+    try:
+        ok_base, base_rts, _ = client.list_runtimes(quota_project, timeout=30.0)
+    except ProxyNodeError as exc:
+        raise StartError(f"proxy node error: {exc}") from exc
     baseline_names = {str(r.get("name")) for r in base_rts if r.get("name")} if ok_base else set()
 
     attempt = 0
@@ -491,6 +504,8 @@ def alloc_via_mcp(
                 shape="SHAPE_STANDARD",
                 timeout=120.0,
             )
+        except ProxyNodeError as exc:
+            raise StartError(f"proxy node error: {exc}") from exc
         except McpUnavailableError as exc:
             attempt += 1
             consecutive_bridge_err += 1
@@ -512,18 +527,21 @@ def alloc_via_mcp(
         consecutive_bridge_err = 0
         kind = classify_mcp_error(res)
         if kind is McpErrorKind.OK and (res.structured.get("connectionInfo") or res.structured.get("name")):
-            handover_mcp_runtime(
-                paths=paths,
-                logger=logger,
-                check_stop=hooks.check_stop,
-                client=client,
-                bridge=bridge,
-                quota_project=quota_project,
-                session=session,
-                rt=res.structured,
-                s=s,
-                baseline_endpoints=baseline_endpoints,
-            )
+            try:
+                handover_mcp_runtime(
+                    paths=paths,
+                    logger=logger,
+                    check_stop=hooks.check_stop,
+                    client=client,
+                    bridge=bridge,
+                    quota_project=quota_project,
+                    session=session,
+                    rt=res.structured,
+                    s=s,
+                    baseline_endpoints=baseline_endpoints,
+                )
+            except ProxyNodeError as exc:
+                raise StartError(f"proxy node error: {exc}") from exc
             hooks.set_alloc_note("")
             return True
 
@@ -553,7 +571,10 @@ def alloc_via_mcp(
         hooks.check_stop()
 
         if kind in (McpErrorKind.DEADLINE, McpErrorKind.UNCERTAIN):
-            ok_chk, rts_now, _ = client.list_runtimes(quota_project, timeout=30.0)
+            try:
+                ok_chk, rts_now, _ = client.list_runtimes(quota_project, timeout=30.0)
+            except ProxyNodeError as exc:
+                raise StartError(f"proxy node error: {exc}") from exc
             if ok_chk:
                 new_rts = [r for r in rts_now if str(r.get("name") or "") not in baseline_names]
                 for rt in new_rts:
@@ -562,18 +583,21 @@ def alloc_via_mcp(
                         logger.log(
                             f"MCP allocation attempt {attempt} reconciled via list_runtimes: {rt.get('name')}"
                         )
-                        handover_mcp_runtime(
-                            paths=paths,
-                            logger=logger,
-                            check_stop=hooks.check_stop,
-                            client=client,
-                            bridge=bridge,
-                            quota_project=quota_project,
-                            session=session,
-                            rt=rt,
-                            s=s,
-                            baseline_endpoints=baseline_endpoints,
-                        )
+                        try:
+                            handover_mcp_runtime(
+                                paths=paths,
+                                logger=logger,
+                                check_stop=hooks.check_stop,
+                                client=client,
+                                bridge=bridge,
+                                quota_project=quota_project,
+                                session=session,
+                                rt=rt,
+                                s=s,
+                                baseline_endpoints=baseline_endpoints,
+                            )
+                        except ProxyNodeError as exc:
+                            raise StartError(f"proxy node error: {exc}") from exc
                         hooks.set_alloc_note("")
                         return True
                 if new_rts:

@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -14,6 +15,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from basalt_colab.colab import Logger, colab_env, colab_run, save_session
@@ -1068,6 +1070,107 @@ class ControlNodesEndpointTests(unittest.TestCase):
         code, deleted = self._req("POST", "/_control/nodes", {"action": "delete", "id": nid})
         self.assertEqual(code, 200)
         self.assertEqual(deleted["nodes"], [])
+
+    def test_mcp_bridge_local_ipc_and_handover_abort_direct_fallback(self) -> None:
+        from basalt_colab import allocator, diagnostics, mcp
+        from basalt_colab.allocator import AllocHooks, StartError
+
+        # 1. Pure-local IPC actions in ColabCliBridge._run_bridge bypass proxy resolution
+        bridge = mcp.ColabCliBridge(python_exe=sys.executable, paths=self.paths)
+        captured_calls: list[dict[str, Any]] = []
+
+        def fake_colab_env(*, include_proxy: bool = True, control_proxy: str | None = None) -> dict[str, str]:
+            captured_calls.append({"include_proxy": include_proxy, "control_proxy": control_proxy})
+            return dict(os.environ)
+
+        class _FakeProc:
+            returncode = 0
+
+            def communicate(self, *_a: Any, **_kw: Any) -> tuple[bytes, bytes]:
+                return b'{"ok": true, "raw": "{}"}\n', b""
+
+        with (
+            mock.patch("basalt_colab.mcp.colab_env", side_effect=fake_colab_env),
+            mock.patch("basalt_colab.mcp.subprocess.Popen", return_value=_FakeProc()),
+            mock.patch("basalt_colab.mcp.resolve_active_proxy_url", side_effect=ProxyNodeError("core down")),
+        ):
+            res_local = bridge._run_bridge({"action": "read_oauth_json"})
+            self.assertTrue(res_local["ok"])
+            self.assertEqual(captured_calls[-1], {"include_proxy": False, "control_proxy": None})
+
+            with self.assertRaises(ProxyNodeError):
+                bridge._run_bridge({"action": "get_token"})
+
+        # 2. alloc_via_mcp translates ProxyNodeError into StartError("proxy node error: ...") -> switch_direct
+        hooks = AllocHooks(
+            check_stop=lambda: None,
+            sleep_cancelable=lambda _s: None,
+            set_channel=lambda _c: None,
+            set_alloc_note=lambda _n: None,
+            set_active_sessions=lambda _n: None,
+            record_failure=lambda *_a: None,
+        )
+        test_logger = Logger(self.paths, echo=False)
+        with mock.patch("basalt_colab.allocator.prepare_mcp_client", side_effect=ProxyNodeError("vless core stopped")):
+            with self.assertRaises(StartError) as cm:
+                allocator.alloc_via_mcp(
+                    paths=self.paths,
+                    logger=test_logger,
+                    hooks=hooks,
+                    cfg=self.cfg,
+                    session="basalt-ds41",
+                    s={},
+                    alloc_backend="auto",
+                    wait_gpu=False,
+                    wait_limit_min=0.0,
+                    alloc_start=time.time(),
+                    deadline=None,
+                    max_attempts=1,
+                    delay_scale=0.01,
+                    baseline_endpoints=set(),
+                )
+        err_msg = str(cm.exception)
+        self.assertTrue(err_msg.startswith("proxy node error:"), err_msg)
+        cls = diagnostics.classify_error(err_msg)
+        self.assertIsNotNone(cls)
+        assert cls is not None
+        self.assertEqual(cls["kind"], "proxy_node_error")
+        self.assertEqual(cls["recovery_action"], "switch_direct")
+
+        # 3. handover_mcp_runtime abort cleanup falls back direct when proxy stop & delete fail
+        stop_calls: list[Any] = []
+
+        def fake_colab_run(args: list[str], *_a: Any, control_proxy: str | None = None, **_kw: Any) -> tuple[int, str]:
+            stop_calls.append((args[:2], control_proxy))
+            if args[:2] == ["stop", "-s"] and control_proxy is None:
+                return 1, "proxy node error: dead"
+            return 0, "ok"
+
+        fake_client = mock.MagicMock()
+        fake_client.delete_runtime.side_effect = ProxyNodeError("dead proxy")
+        fake_bridge = mock.MagicMock()
+        fake_bridge.register_session.side_effect = RuntimeError("register failed")
+
+        with (
+            mock.patch("basalt_colab.allocator.colab_run", side_effect=fake_colab_run),
+            mock.patch("basalt_colab.allocator.ensure_mcp_runtime_deleted", return_value=False) as m_del,
+        ):
+            with self.assertRaises(RuntimeError):
+                allocator.handover_mcp_runtime(
+                    paths=self.paths,
+                    logger=test_logger,
+                    check_stop=lambda: None,
+                    client=fake_client,
+                    bridge=fake_bridge,
+                    quota_project="proj-1",
+                    session="basalt-ds41",
+                    rt={"name": "runtimes/r-abort", "connectionInfo": {"endpoint": "ep-1"}},
+                    s={"name": "basalt-ds41"},
+                    baseline_endpoints=set(),
+                )
+        self.assertIn((["stop", "-s"], ""), stop_calls)
+        m_del.assert_called_once()
+        self.assertEqual(m_del.call_args.kwargs.get("proxy_url"), "")
 
 
 if __name__ == "__main__":
