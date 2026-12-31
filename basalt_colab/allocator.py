@@ -45,6 +45,7 @@ from basalt_colab.mcp import (
 )
 from basalt_colab.paths import Paths
 from basalt_colab.proc import Logger, alive, kill_rec, proc_start, redact, spawn_detached
+from basalt_colab.proxy_nodes import ProxyNodeError, resolve_active_proxy_url
 from basalt_colab.usage import UsageLedger
 
 
@@ -115,8 +116,17 @@ def spawn_watchdog(paths: Paths, session: str, t0: float, max_hours: float, idle
 
 
 def _teardown_needs_direct_fallback(paths: Paths, logger: Logger, configured: str | None = None) -> bool:
-    """Returns True if a configured control_proxy is unreachable and teardown must fall back direct."""
-    proxy = resolve_control_proxy(paths) if configured is None else configured
+    """Returns True if an active exit proxy or control_proxy is unreachable and teardown must fall back direct."""
+    if configured is None:
+        try:
+            proxy = resolve_active_proxy_url(paths) or resolve_control_proxy(paths)
+        except ProxyNodeError as exc:
+            logger.log(
+                f"teardown: active exit proxy unavailable ({redact(str(exc))}); falling back direct to stop G4 safely"
+            )
+            return True
+    else:
+        proxy = configured
     if not proxy:
         return False
     ok, _, err = check_control_proxy_tcp(proxy, timeout=2.0)
@@ -147,26 +157,53 @@ def run_watchdog(paths: Paths, session: str, t0: float, deadline: float, idle_mi
             logger.log(f"watchdog {session}: {why}, stopping the VM")
             kill_rec((s or {}).get("tunnel"))
             direct = _teardown_needs_direct_fallback(paths, logger)
+            has_proxy = bool(resolve_control_proxy(paths))
+            if not has_proxy:
+                try:
+                    has_proxy = bool(resolve_active_proxy_url(paths))
+                except ProxyNodeError:
+                    has_proxy = True
             for _ in range(3):
                 rc_stop, _ = (
                     colab_run(["stop", "-s", session], 120, control_proxy="")
                     if direct
                     else colab_run(["stop", "-s", session], 120)
                 )
-                if rc_stop != 0 and not direct and resolve_control_proxy(paths):
-                    logger.log(f"watchdog {session}: stop via control_proxy failed; retrying direct")
+                if rc_stop != 0 and not direct and has_proxy:
+                    logger.log(f"watchdog {session}: stop via proxy failed; retrying direct")
                     direct = True
                     colab_run(["stop", "-s", session], 120, control_proxy="")
-                alive_now = session_alive(session, control_proxy="") if direct else session_alive(session)
+                if not direct and has_proxy:
+                    rc_alive, named_alive, _ = list_colab_sessions(timeout=90)
+                    if rc_alive != 0:
+                        logger.log(f"watchdog {session}: sessions check via proxy failed; retrying stop direct")
+                        direct = True
+                        colab_run(["stop", "-s", session], 120, control_proxy="")
+                        alive_now = session_alive(session, control_proxy="")
+                    else:
+                        alive_now = session in named_alive
+                else:
+                    alive_now = session_alive(session, control_proxy="") if direct else session_alive(session)
                 if not alive_now:
                     break
                 time.sleep(5)
+            if not direct and has_proxy:
+                rc_final, named_final, _ = list_colab_sessions(timeout=90)
+                if rc_final != 0:
+                    logger.log(f"watchdog {session}: final sessions check via proxy failed; falling back direct")
+                    direct = True
+                    colab_run(["stop", "-s", session], 120, control_proxy="")
+                    cli_still = session_alive(session, control_proxy="")
+                else:
+                    cli_still = session in named_final
+            else:
+                cli_still = session_alive(session, control_proxy="") if direct else session_alive(session)
             mcp_still = (
                 ensure_mcp_runtime_deleted(paths, s or {}, logger, proxy_url="")
                 if direct
                 else ensure_mcp_runtime_deleted(paths, s or {}, logger)
             )
-            still_alive = (session_alive(session, control_proxy="") if direct else session_alive(session)) or mcp_still
+            still_alive = cli_still or mcp_still
             logger.log(f"watchdog {session}: session {'STILL ACTIVE' if still_alive else 'stopped'}")
             return
         time.sleep(max(0.2, min(poll, deadline - now)))
@@ -186,8 +223,22 @@ def stop_cloud(
     session = (s or {}).get("name") or cfg.colab.session
     s = s or {"name": session}
     kill_rec(s.get("tunnel"))
-    configured_proxy = cfg.colab.control_proxy or resolve_control_proxy(paths)
-    direct = _teardown_needs_direct_fallback(paths, logger, configured=configured_proxy)
+    try:
+        active_node_proxy = resolve_active_proxy_url(paths)
+        node_err = ""
+    except ProxyNodeError as exc:
+        active_node_proxy = None
+        node_err = str(exc)
+    if node_err:
+        logger.log(
+            f"down ({reason}): active exit proxy unavailable ({redact(node_err)}); "
+            "falling back direct to stop G4 safely"
+        )
+        direct = True
+        configured_proxy = ""
+    else:
+        configured_proxy = active_node_proxy or cfg.colab.control_proxy or resolve_control_proxy(paths)
+        direct = _teardown_needs_direct_fallback(paths, logger, configured=configured_proxy)
     if configured_proxy and not direct:
         rc_chk, named_chk, _ = list_colab_sessions(timeout=90)
         if rc_chk != 0:
@@ -217,11 +268,48 @@ def stop_cloud(
                 if not session_alive(session, control_proxy=""):
                     break
             else:
-                colab_run(["stop", "-s", session], 120)
-                if not session_alive(session):
-                    break
+                rc_stop, _ = colab_run(["stop", "-s", session], 120)
+                if rc_stop != 0 and configured_proxy:
+                    logger.log(
+                        f"down ({reason}): stop via proxy ({redact(configured_proxy)}) failed (rc={rc_stop}); "
+                        "falling back direct to stop G4 safely"
+                    )
+                    direct = True
+                    colab_run(["stop", "-s", session], 120, control_proxy="")
+                    if not session_alive(session, control_proxy=""):
+                        break
+                elif configured_proxy:
+                    rc_alive, named_alive, _ = list_colab_sessions(timeout=90)
+                    if rc_alive != 0:
+                        logger.log(
+                            f"down ({reason}): sessions check via proxy ({redact(configured_proxy)}) failed "
+                            f"(rc={rc_alive}); falling back direct to stop G4 safely"
+                        )
+                        direct = True
+                        colab_run(["stop", "-s", session], 120, control_proxy="")
+                        if not session_alive(session, control_proxy=""):
+                            break
+                    elif session not in named_alive:
+                        break
+                else:
+                    if not session_alive(session):
+                        break
             time.sleep(5)
-    still = session_alive(session, control_proxy="") if direct else session_alive(session)
+    if not direct and configured_proxy:
+        rc_still, named_still, _ = list_colab_sessions(timeout=90)
+        if rc_still != 0:
+            logger.log(
+                f"down ({reason}): final sessions check via proxy ({redact(configured_proxy)}) failed "
+                f"(rc={rc_still}); falling back direct to verify G4 teardown"
+            )
+            direct = True
+            if was_alive:
+                colab_run(["stop", "-s", session], 120, control_proxy="")
+            still = session_alive(session, control_proxy="")
+        else:
+            still = session in named_still
+    else:
+        still = session_alive(session, control_proxy="") if direct else session_alive(session)
     if s.get("mcp_runtime_name"):
         mcp_still = (
             ensure_mcp_runtime_deleted(paths, s, logger, proxy_url="")

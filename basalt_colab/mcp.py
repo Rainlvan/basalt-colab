@@ -38,7 +38,8 @@ from basalt_colab.colab import (
 )
 from basalt_colab.config import Config
 from basalt_colab.diagnostics import DEADLINE_RE, HTTP_503_RE, PRECOND_RE, PROXY_ERR_RE, RATE_LIMIT_RE
-from basalt_colab.paths import IS_WIN, Paths, atomic_write_bytes
+from basalt_colab.paths import IS_WIN, Paths, atomic_write_bytes, get_paths
+from basalt_colab.proxy_nodes import ProxyNodeError, resolve_active_proxy_url
 
 DEFAULT_MCP_URL = "https://colaboratory.googleapis.com/mcp"
 DEFAULT_CRM_URL = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE"
@@ -306,7 +307,12 @@ def classify_mcp_error(res: McpCallResult) -> McpErrorKind:
         return McpErrorKind.OK
     txt = res.text
     up = txt.upper()
-    if res.http_status == 407 or PROXY_ERR_RE.search(txt):
+    if (
+        res.http_status == 407
+        or PROXY_ERR_RE.search(txt)
+        or "PROXY NODE ERROR" in up
+        or "PROXY NODE NOT READY" in up
+    ):
         return McpErrorKind.PERMANENT
     if res.http_status == 429 or RATE_LIMIT_RE.search(txt):
         return McpErrorKind.RATE_LIMIT
@@ -702,7 +708,10 @@ class ColabCliBridge:
         self._cached_expiry_ts: float | None = None
 
     def _effective_proxy(self) -> str:
-        return self._proxy_url if self._proxy_url is not None else resolve_control_proxy(self._paths)
+        if self._proxy_url is not None:
+            return self._proxy_url
+        active = resolve_active_proxy_url(self._paths or get_paths())
+        return active if active else resolve_control_proxy(self._paths)
 
     def _run_bridge(
         self,
@@ -712,7 +721,7 @@ class ColabCliBridge:
     ) -> dict[str, Any]:
         if not self.python_exe:
             raise McpUnavailableError("google-colab-cli Python interpreter not found")
-        env = colab_env()
+        env = colab_env(control_proxy=self._proxy_url)
         # Safety net: guarantee no internal colab_cli HTTP call can ever hang without a socket timeout.
         env.setdefault("COLAB_CLI_REQUEST_TIMEOUT", "15")
         last_err: McpUnavailableError | None = None
@@ -972,11 +981,19 @@ class ColabMcpClient:
             if extra_headers:
                 headers.update(extra_headers)
             req = urllib.request.Request(url, data=data, headers=headers, method=method)
-            eff_proxy = (
-                ""
-                if is_loopback_url(url)
-                else (self._proxy_url if self._proxy_url is not None else resolve_control_proxy(self._paths))
-            )
+            try:
+                eff_proxy = (
+                    ""
+                    if is_loopback_url(url)
+                    else (
+                        self._proxy_url
+                        if self._proxy_url is not None
+                        else (resolve_active_proxy_url(self._paths or get_paths()) or resolve_control_proxy(self._paths))
+                    )
+                )
+            except ProxyNodeError as exc:
+                dt = time.monotonic() - t0
+                return 0, {"raw_status": 0, "raw_text": f"proxy node error: {exc}"}, dt
             try:
                 if eff_proxy:
                     opener = urllib.request.build_opener(
@@ -1162,7 +1179,11 @@ def prepare_mcp_client(
     proxy_url: str | None = None,
 ) -> tuple[ColabMcpClient, ColabCliBridge, str, int]:
     """Initializes MCP client + colab CLI bridge and resolves a verified quota project."""
-    eff_proxy = cfg.colab.control_proxy if proxy_url is None else proxy_url
+    if proxy_url is not None:
+        eff_proxy: str | None = proxy_url
+    else:
+        active_node = resolve_active_proxy_url(paths)
+        eff_proxy = active_node if active_node else (cfg.colab.control_proxy or None)
     if bridge is None:
         py = find_colab_python(colab_exe=colab_exe)
         if not py:
@@ -1266,13 +1287,20 @@ def ensure_mcp_runtime_deleted(
             client = ColabMcpClient(bridge.get_access_token, proxy_url=proxy_url, paths=paths)
 
         ok, rts, _ = client.list_runtimes(qp, timeout=30.0)
-        if not ok and created_client and proxy_url is None and resolve_control_proxy(paths):
-            if logger:
-                logger.log("mcp teardown: control_proxy unreachable; retrying directly to prevent G4 billing leak")
-            if created_bridge and py:
-                bridge = ColabCliBridge(py, proxy_url="", paths=paths)
-            client = ColabMcpClient(bridge.get_access_token, proxy_url="", paths=paths)
-            ok, rts, _ = client.list_runtimes(qp, timeout=30.0)
+        if not ok and created_client and proxy_url is None:
+            has_proxy = bool(resolve_control_proxy(paths))
+            if not has_proxy:
+                try:
+                    has_proxy = bool(resolve_active_proxy_url(paths))
+                except ProxyNodeError:
+                    has_proxy = True
+            if has_proxy:
+                if logger:
+                    logger.log("mcp teardown: proxy unreachable; retrying directly to prevent G4 billing leak")
+                if created_bridge and py:
+                    bridge = ColabCliBridge(py, proxy_url="", paths=paths)
+                client = ColabMcpClient(bridge.get_access_token, proxy_url="", paths=paths)
+                ok, rts, _ = client.list_runtimes(qp, timeout=30.0)
         if ok and all(r.get("name") != rt_name for r in rts):
             return False
         if not ok:

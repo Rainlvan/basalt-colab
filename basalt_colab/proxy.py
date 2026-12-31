@@ -28,10 +28,12 @@ from basalt_colab.config import (
     save_config,
 )
 from basalt_colab.console import render_console_html
+from basalt_colab.diagnostics import preflight_proxy_check, preflight_proxy_check_summary
 from basalt_colab.lifecycle import UPSTREAM_TIMEOUT, Manager, VmState
 from basalt_colab.manifest import Manifest
 from basalt_colab.paths import IS_WIN, Paths, atomic_write_text
 from basalt_colab.proc import Logger, read_api_key, read_bytes, redact, release_lock, take_lock, update_lock
+from basalt_colab.proxy_nodes import ProxyNodeError, ProxyNodeManager
 from basalt_colab.usage import UsageLedger
 
 MAX_BODY = 64 << 20
@@ -166,6 +168,7 @@ class ProxyServer(ThreadingHTTPServer):
     allow_reuse_address = not IS_WIN
     mgr: Manager
     paths: Paths
+    proxy_nodes: ProxyNodeManager | None = None
 
     def server_bind(self) -> None:
         if sys.platform == "win32":
@@ -230,6 +233,8 @@ class _ControlPlaneMixin:
             return self._ctrl_logs(include_vm=(qs.get("vm") or ["0"])[0] == "1")
         if path == "/_control/config":
             return self._ctrl_config(body)
+        if path == "/_control/nodes":
+            return self._ctrl_nodes(body)
         if path == "/_control/reload" and body is not None:
             return self._ctrl_reload(body)
         if path in ("/_control/up", "/_control/down", "/_control/restart") and body is not None:
@@ -381,6 +386,68 @@ class _ControlPlaneMixin:
         except (ValueError, ConfigError) as e:
             self.fail(400, str(e), obj=error_obj(400, str(e), "invalid_request_error"))
 
+    def _ctrl_nodes(self, body: bytes | None) -> None:
+        mgr = self.server.mgr
+        pn = self.server.proxy_nodes
+        if pn is None:
+            return self.fail(
+                404,
+                "proxy node manager not configured",
+                obj=error_obj(404, "proxy node manager not configured", "not_found_error"),
+            )
+        if body is None:
+            return self.send_json(200, pn.snapshot())
+        try:
+            payload = json.loads(body or b"{}")
+            if not isinstance(payload, dict):
+                raise ProxyNodeError("request body must be a JSON object")
+            action = str(payload.get("action") or "").strip().lower()
+            prev_active_id = str(pn.summary().get("id") or "")
+            if action == "add":
+                uri = str(payload.get("uri") or "")
+                name = str(payload.get("name") or "")
+                raw_act = payload.get("activate", True)
+                if isinstance(raw_act, bool):
+                    activate = raw_act
+                elif isinstance(raw_act, str) and raw_act.strip().lower() in ("true", "1", "yes", "on"):
+                    activate = True
+                elif isinstance(raw_act, str) and raw_act.strip().lower() in ("false", "0", "no", "off", ""):
+                    activate = False
+                else:
+                    raise ProxyNodeError("'activate' must be a boolean")
+                res = pn.add_node(uri=uri, name=name, activate=activate)
+            elif action == "select":
+                node_id = str(payload.get("id") or "")
+                res = pn.select_node(node_id)
+            elif action == "rename":
+                node_id = str(payload.get("id") or "")
+                name = str(payload.get("name") or "")
+                res = pn.rename_node(node_id, name)
+            elif action == "delete":
+                node_id = str(payload.get("id") or "")
+                res = pn.delete_node(node_id)
+            elif action == "test":
+                node_id = str(payload.get("id") or "")
+                res = pn.test_node(node_id)
+            elif action == "install_core":
+                res = pn.install_core()
+            else:
+                raise ProxyNodeError(
+                    f"unknown node action {action!r} "
+                    "(expected add, select, rename, delete, test, or install_core)"
+                )
+            if action in ("select", "add", "delete", "install_core"):
+                new_sum = pn.summary()
+                new_active_id = str(new_sum.get("id") or "")
+                if new_active_id != prev_active_id or preflight_proxy_check_summary(new_sum) is None:
+                    mgr.set_preflight_error(None)
+            mgr.bump_nodes_rev()
+            res["ok"] = True
+            self.send_json(200, res)
+        except (ValueError, ProxyNodeError, OSError) as e:
+            safe_msg = redact(str(e), read_api_key(self.server.paths))
+            self.fail(400, safe_msg, obj=error_obj(400, safe_msg, "invalid_request_error"))
+
     def _ctrl_reload(self, body: bytes) -> None:
         mgr, paths = self.server.mgr, self.server.paths
         try:
@@ -434,7 +501,21 @@ class _ControlPlaneMixin:
                     say(f"FAILED {mgr.redact_text(str(e))}")
                     self.wfile.write(b"0\r\n\r\n")
                     return
-                if pre_proxy:
+                has_active_node = False
+                if pre_ov.control_proxy is None:
+                    pn_sum = self.server.proxy_nodes.summary() if self.server.proxy_nodes is not None else None
+                    has_active_node = bool(pn_sum and str(pn_sum.get("id") or "").strip())
+                    pf_err_r = preflight_proxy_check_summary(pn_sum)
+                    if pf_err_r:
+                        safe_pf_r = mgr.redact_text(pf_err_r)
+                        with mgr.cond:
+                            if mgr.state is VmState.OFF:
+                                mgr.preflight_error = safe_pf_r
+                                mgr._bump()
+                        say(f"FAILED {safe_pf_r}")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                if pre_proxy and (pre_ov.control_proxy is not None or not has_active_node):
                     ok_p, _, err_p = check_control_proxy_tcp(pre_proxy, timeout=3.0)
                     if not ok_p:
                         say(f"FAILED {mgr.redact_text(f'control_proxy unreachable ({pre_proxy}): {err_p}')}")
@@ -468,7 +549,25 @@ class _ControlPlaneMixin:
                     self.wfile.write(b"0\r\n\r\n")
                     return
                 if_off = bool(opts.get("if_off")) and not held_restart
+                pf_err = preflight_proxy_check(self.server.proxy_nodes) if overrides.control_proxy is None else None
                 with mgr.cond:
+                    if not held_restart and mgr.restarting:
+                        say("ALREADY_RESTARTING")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                    if if_off and mgr.state is not VmState.OFF:
+                        say(f"ALREADY_ACTIVE {mgr.state}")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                    if mgr.state is VmState.OFF and pf_err:
+                        safe_pf = mgr.redact_text(pf_err)
+                        mgr.preflight_error = safe_pf
+                        mgr._bump()
+                        say(f"FAILED {safe_pf}")
+                        self.wfile.write(b"0\r\n\r\n")
+                        return
+                    if mgr.state is VmState.OFF:
+                        mgr.preflight_error = None
                     joined = mgr.state is VmState.STARTING
                     t0, sent = (mgr.begun if joined else time.time()), [0 if joined else len(mgr.steps)]
 
@@ -924,8 +1023,12 @@ def serve(paths: Paths, cfg: Config, manifest: Manifest, detached: bool = False)
         release_lock(paths)
         sys.exit(f"cannot serve on {cfg.proxy.bind}:{cfg.proxy.port}: {e} (set BASALT_COLAB_PORT)")
     ledger = UsageLedger(paths.usage_file)
+    proxy_nodes = ProxyNodeManager(paths, logger)
     srv.paths = paths
-    srv.mgr = Manager(paths, cfg, manifest, ledger, logger)
+    srv.proxy_nodes = proxy_nodes
+    srv.mgr = Manager(paths, cfg, manifest, ledger, logger, proxy_nodes=proxy_nodes)
+    proxy_nodes.set_on_change(srv.mgr.bump_nodes_rev)
+    proxy_nodes.startup()
     for sig in ("SIGTERM", "SIGBREAK", "SIGHUP"):
         if hasattr(signal, sig):
             signal.signal(getattr(signal, sig), _interrupt)
@@ -947,5 +1050,6 @@ def serve(paths: Paths, cfg: Config, manifest: Manifest, detached: bool = False)
             srv.mgr.shutdown()
         except KeyboardInterrupt:
             logger.log("serve: second interrupt, leaving the VM to the watchdog")
+        proxy_nodes.shutdown()
         release_lock(paths)
         logger.log("serve: exit")

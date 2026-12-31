@@ -99,6 +99,7 @@ from basalt_colab.proc import (
 from basalt_colab.proc import (
     update_lock as update_lock,
 )
+from basalt_colab.proxy_nodes import ProxyNodeError, resolve_active_proxy_url
 
 VM_PORT = 18080
 KEYRING_SHIM_DIR = PACKAGE_DIR / "keyring_shim"
@@ -228,7 +229,11 @@ def colab_env(
         if not env.get("BASALT_COLAB_KEYRING_FILE"):
             env["BASALT_COLAB_KEYRING_FILE"] = str(get_paths().state_dir / "colab_keyring.json")
     if include_proxy and not (extra and ("HTTPS_PROXY" in extra or "https_proxy" in extra)):
-        eff_proxy = resolve_control_proxy() if control_proxy is None else control_proxy
+        eff_proxy = (
+            control_proxy
+            if control_proxy is not None
+            else (resolve_active_proxy_url(get_paths()) or resolve_control_proxy())
+        )
         if eff_proxy:
             no_proxy = merge_no_proxy(env.get("NO_PROXY") or env.get("no_proxy") or "")
             env["HTTP_PROXY"] = eff_proxy
@@ -265,11 +270,15 @@ def colab_run(
     *,
     control_proxy: str | None = None,
 ) -> tuple[int, str]:
+    try:
+        env = colab_env(extra_env, control_proxy=control_proxy)
+    except ProxyNodeError as exc:
+        return 1, f"proxy node error: {exc}"
     return run_cmd(
         colab_cmd() + args,
         timeout,
         input_text,
-        env=colab_env(extra_env, control_proxy=control_proxy),
+        env=env,
     )
 
 

@@ -65,12 +65,14 @@ from basalt_colab.diagnostics import (
     BootTrace,
     build_alloc_diag,
     classify_error,
+    preflight_proxy_check_summary,
     should_probe_fast_precondition,
 )
 from basalt_colab.manifest import Manifest
 from basalt_colab.mcp import refresh_mcp_session_token
 from basalt_colab.paths import IS_WIN, Paths
 from basalt_colab.proc import CHILD_FLAGS, Logger, alive, kill_rec, kill_tree, me, proc_start, read_api_key, redact
+from basalt_colab.proxy_nodes import ProxyNodeError, ProxyNodeManager
 from basalt_colab.usage import UsageLedger
 
 BOOT_TIMEOUT = 2100
@@ -160,12 +162,21 @@ def _env_fingerprint() -> str:
 class Manager:
     """Colab G4 lifecycle manager inside serve: wake on demand, hold waiters, repair tunnel, auto-stop."""
 
-    def __init__(self, paths: Paths, cfg: Config, manifest: Manifest, ledger: UsageLedger, logger: Logger) -> None:
+    def __init__(
+        self,
+        paths: Paths,
+        cfg: Config,
+        manifest: Manifest,
+        ledger: UsageLedger,
+        logger: Logger,
+        proxy_nodes: ProxyNodeManager | None = None,
+    ) -> None:
         self.paths = paths
         self.cfg = cfg
         self.manifest = manifest
         self.ledger = ledger
         self.logger = logger
+        self.proxy_nodes = proxy_nodes
         self.cond = threading.Condition()
         self._rev = 0
         self.state: VmState = VmState.OFF
@@ -201,6 +212,8 @@ class Manager:
         self._overrides: BootOverrides = BootOverrides()
         self._pending_basalt: BasaltConfig | None = None
         self.config_rev = 1
+        self.nodes_rev = 1
+        self.preflight_error: str | None = None
         self._config_stat = _file_stat_sig(paths.config_file)
         self._config_hash = _file_sha256(paths.config_file)
         self._disk_cfg_cache: tuple[tuple[int, int, str], Config | None] | None = None
@@ -211,6 +224,17 @@ class Manager:
     def _bump(self) -> None:
         self._rev += 1
         self.cond.notify_all()
+
+    def bump_nodes_rev(self) -> None:
+        with self.cond:
+            self.nodes_rev += 1
+            self._bump()
+
+    def set_preflight_error(self, msg: str | None) -> None:
+        with self.cond:
+            if self.preflight_error != msg:
+                self.preflight_error = msg
+                self._bump()
 
     def _api_key(self) -> str:
         sig = _file_stat_sig(self.paths.key_file)
@@ -424,6 +448,7 @@ class Manager:
         self.state = VmState.STARTING
         if new:
             self.fail_msg = ""
+            self.preflight_error = None
         self.steps, self.stop_reason, self.no_tunnel, self.begun = [], None, False, time.time()
         self.explicit_up, self.waiter_lost_at, self.alloc_note = explicit, None, ""
         wgpu, wmin = self._overrides.resolve_wait_gpu(self.cfg)
@@ -431,11 +456,16 @@ class Manager:
             ab = self._overrides.resolve_alloc_backend(self.cfg)
         except ConfigError:
             ab = self.cfg.colab.alloc_backend
+        p_sum = self.proxy_nodes.summary() if self.proxy_nodes is not None else {}
+        exit_id = str(p_sum.get("id") or "").strip() if isinstance(p_sum, dict) else ""
+        exit_name = str(p_sum.get("name") or exit_id).strip() if exit_id else "direct"
         self._trace = BootTrace(
             attempt=self.attempt,
             alloc_backend=ab,
             wait_gpu=wgpu,
             wait_gpu_min=wmin,
+            exit_node_id=exit_id,
+            exit_node=exit_name,
         )
         self._bump()
         threading.Thread(target=self._run_start, args=(self.attempt, new), daemon=True).start()
@@ -562,7 +592,31 @@ class Manager:
     def _start(self, new: bool) -> bool:
         session = self.cfg.colab.session
         s = load_session(self.paths)
-        rc_s, named_sessions, baseline_orphans = list_colab_sessions()
+        proxy_ov: str | None = None
+        if self._overrides.control_proxy is not None:
+            try:
+                proxy_ov = self._overrides.resolve_control_proxy(self.cfg)
+            except ConfigError as e:
+                raise StartError(str(e)) from e
+        if self.proxy_nodes is not None and proxy_ov is None:
+            try:
+                self.proxy_nodes.active_proxy_url()
+            except ProxyNodeError as exc:
+                raise StartError(f"proxy node error: {exc}") from exc
+        rc_s, named_sessions, baseline_orphans = (
+            list_colab_sessions(control_proxy=proxy_ov) if proxy_ov is not None else list_colab_sessions()
+        )
+        if rc_s != 0:
+            if self.proxy_nodes is not None and proxy_ov is None:
+                try:
+                    self.proxy_nodes.active_proxy_url()
+                except ProxyNodeError as exc:
+                    raise StartError(f"proxy node error: {exc}") from exc
+            if s:
+                raise StartError(
+                    f"cannot verify existing Colab session {session} (colab sessions exited {rc_s}); "
+                    "preserving local session state"
+                )
         if rc_s == 0 and session in named_sessions:
             self.logger.log(f"session {session} is running, adopting it")
             s = s or {
@@ -689,7 +743,13 @@ class Manager:
         except ConfigError as e:
             raise StartError(str(e)) from e
         proxy_ov: str | None = control_proxy if self._overrides.control_proxy is not None else None
-        if control_proxy:
+        active_node_url: str | None = None
+        if self.proxy_nodes is not None and proxy_ov is None:
+            try:
+                active_node_url = self.proxy_nodes.active_proxy_url()
+            except ProxyNodeError as exc:
+                raise StartError(f"proxy node error: {exc}") from exc
+        if control_proxy and (proxy_ov is not None or not active_node_url):
             ok_p, _, err_p = check_control_proxy_tcp(control_proxy, timeout=3.0)
             if not ok_p:
                 raise StartError(f"control_proxy unreachable ({redact(control_proxy)}): {err_p}")
@@ -1063,6 +1123,7 @@ class Manager:
         cfg_rev = self.sync_config_rev()
         basalt = self.basalt_stats()
         api_key = self._api_key()
+        proxy_summary = self.proxy_nodes.summary() if self.proxy_nodes is not None else None
         with self.cond:
             s = self.sess or {}
             state: str = "ready (tunnel reconnecting)" if self.state is VmState.READY and not self.tunnel_ok else str(self.state)
@@ -1077,7 +1138,11 @@ class Manager:
             running_cfg = self.cfg.clone()
             pending_basalt = self._pending_basalt
             trace_snap = self._trace.snapshot()
-            fail_msg = self.fail_msg
+            pf_err = self.preflight_error
+            if pf_err and preflight_proxy_check_summary(proxy_summary) is None:
+                pf_err = None
+                self.preflight_error = None
+            fail_msg = pf_err or self.fail_msg
             is_pre_alloc = self.state is VmState.STARTING and not any(k == "allocated" for k, _, _ in self.steps)
             res: dict[str, Any] = {
                 "state": state,
@@ -1120,14 +1185,16 @@ class Manager:
                 "stages": s.get("stages"),
                 "last_error": fail_msg or None,
                 "config_rev": cfg_rev,
+                "nodes_rev": self.nodes_rev,
                 "restarting": self.restarting,
                 "pid": os.getpid(),
                 "basalt": basalt,
+                "proxy_node": proxy_summary,
             }
         pending_cold = self._pending_cold_fields(running_cfg, state, pending_basalt)
         res["config_restart_required"] = bool(pending_cold)
         res["pending_cold_fields"] = pending_cold
-        res["alloc_diag"] = build_alloc_diag(trace_snap) if is_pre_alloc else None
+        res["alloc_diag"] = build_alloc_diag(trace_snap, proxy_summary=proxy_summary) if is_pre_alloc else None
         res["last_error_info"] = (
             classify_error(
                 fail_msg,
@@ -1135,6 +1202,7 @@ class Manager:
                 alloc_backend=running_cfg.colab.alloc_backend,
                 wait_gpu=trace_snap.wait_gpu if trace_snap.attempt > 0 else running_cfg.colab.wait_gpu,
                 wait_gpu_min=trace_snap.wait_gpu_min if trace_snap.attempt > 0 else running_cfg.colab.wait_gpu_min,
+                proxy_summary=proxy_summary,
                 api_key=api_key,
             )
             if fail_msg
